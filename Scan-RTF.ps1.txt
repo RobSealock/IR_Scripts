@@ -1,0 +1,132 @@
+param(
+    [Parameter(Mandatory)][string]$Path,
+    [string]$OutCsv = ".\rtf_scan.csv",
+    [string]$InternalRegex = '^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)',
+    [string]$BenignHosts = '(^|\.)(schemas\.microsoft\.com|microsoft\.com|w3\.org|purl\.org|ns\.adobe\.com|openxmlformats\.org)$'
+)
+
+$latin = [Text.Encoding]::GetEncoding(28591)
+$ME = [Text.RegularExpressions.MatchEvaluator]
+$SEP = [string][char]1   # placeholder for a literal backslash
+
+# Decode escapes and strip control words to get a plain-text view
+function Convert-Rtf([string]$s) {
+    $s = $s.Replace('\\', $SEP)
+    $s = [regex]::Replace($s, '\\''([0-9a-fA-F]{2})', [Text.RegularExpressions.MatchEvaluator]{
+        param($m) $v = [Convert]::ToInt32($m.Groups[1].Value,16)
+        if ($v -eq 0x5C) { $SEP } else { [string][char]$v } })
+    $s = [regex]::Replace($s, '\\u(-?\d+)\??', [Text.RegularExpressions.MatchEvaluator]{
+        param($m) $v = ([int]$m.Groups[1].Value) -band 0xFFFF
+        if ($v -eq 0x5C) { $SEP } else { [string][char]$v } })
+    $s = $s -replace '\\\*', ''
+    $s = [regex]::Replace($s, '\\[a-zA-Z]+-?\d* ?', '')
+    $s = $s -replace '[{}]', ''
+    $s.Replace($SEP, '\')
+}
+
+function Convert-Hex([string]$h) {
+    if ($h.Length % 2) { $h = $h.Substring(0, $h.Length - 1) }
+    if ([Convert].GetMethod('FromHexString', [Type[]]@([string]))) { return [Convert]::FromHexString($h) }
+    $b = New-Object byte[] ($h.Length / 2)
+    for ($i = 0; $i -lt $b.Length; $i++) { $b[$i] = [Convert]::ToByte($h.Substring(2*$i, 2), 16) }
+    $b
+}
+
+$netPatterns = @(
+    '\\\\[A-Za-z0-9._-]{2,}\\[\x20-\x7E]*',
+    '(?i)https?://[^\s\x00()<>"{}\\]+',
+    '(?i)file://[^\s\x00()<>"{}]+',
+    '@SSL', 'DavWWWRoot'
+)
+function Get-NetHits([string]$t) {
+    foreach ($p in $netPatterns) {
+        [regex]::Matches($t, $p) | ForEach-Object { $_.Value.Trim() }
+    }
+}
+
+$oleWords = '(?i)(Equation\.[23]|OLE2Link|StdOleLink|Package|htmlfile|mshta|powershell|cmd\.exe|wscript|cscript|ScriptControl|Shell\.Application|ShellExecute|rundll32)'
+$cw = 'objemb','objlink','objautlink','objupdate','objdata','object','field','fldinst','template',
+      'mmodso','mmdatasource','datastore','bin','pict','shppict'
+
+$results = Get-ChildItem -Path $Path -Include *.rtf,*.doc -Recurse -File -ErrorAction SilentlyContinue |
+  Where-Object { $_.Extension -ieq '.rtf' } | ForEach-Object {
+    $f = $_
+    $b = [IO.File]::ReadAllBytes($f.FullName)
+    $s = $latin.GetString($b)
+
+    $counts = [ordered]@{}
+    foreach ($k in $cw) { $counts[$k] = ([regex]::Matches($s, "\\$k(?![A-Za-z])")).Count }
+
+    $headerOk = $s.StartsWith('{\rt')
+    $plain = Convert-Rtf $s
+
+    # template value and object class names
+    $tmpl = ([regex]::Matches($s, '\\template(?![A-Za-z])\s*([^}]*)') | ForEach-Object { Convert-Rtf $_.Groups[1].Value }) -join ' | '
+    $cls  = ([regex]::Matches($s, '\\objclass(?![A-Za-z])\s*([^}]*)')  | ForEach-Object { Convert-Rtf $_.Groups[1].Value }) -join ' | '
+    $fld  = [regex]::Matches($s, '(?s)\\fldinst(?![A-Za-z])\s*(.{0,600}?)\}') | ForEach-Object { (Convert-Rtf $_.Groups[1].Value).Trim() }
+    $fldHits = $fld | Where-Object { $_ -match '(?i)INCLUDEPICTURE|INCLUDETEXT|\bLINK\b|HYPERLINK|IMPORT|DDEAUTO|\bDDE\b|MERGEFIELD' }
+
+    # decode \objdata hex blobs and scan them
+    $oleHits = New-Object System.Collections.Generic.List[string]
+    $objHits = New-Object System.Collections.Generic.List[string]
+    $objBytes = 0
+    foreach ($m in [regex]::Matches($s, '\\objdata(?![A-Za-z])\s*([0-9A-Fa-f\s]{64,})')) {
+        try {
+            $bytes = Convert-Hex ($m.Groups[1].Value -replace '\s', '')
+            $objBytes += $bytes.Length
+            $views = @($latin.GetString($bytes),
+                       [Text.Encoding]::Unicode.GetString($bytes),
+                       [Text.Encoding]::Unicode.GetString($bytes, 1, $bytes.Length - 1))
+            foreach ($v in $views) {
+                [regex]::Matches($v, $oleWords) | ForEach-Object { $oleHits.Add($_.Value) }
+                Get-NetHits $v | ForEach-Object { $objHits.Add($_) }
+            }
+        } catch { }
+    }
+
+    $hits = @(Get-NetHits $plain) + @(Get-NetHits ($s.Replace('\\', '\'))) + $objHits |
+            Where-Object { $_ } | ForEach-Object { $_.Trim() } | Sort-Object -Unique
+    $oleU = $oleHits | Sort-Object -Unique
+
+    $flags = New-Object System.Collections.Generic.List[string]
+    $remote = '^\s*("?)(\\\\|https?://|file://)|@SSL|DavWWWRoot'
+    if (-not $headerOk)                                  { $flags.Add('BAD_HEADER') }
+    if ($tmpl -match $remote)                            { $flags.Add('TEMPLATE_REMOTE') }
+    elseif ($counts['template'] -gt 0 -and $tmpl.Trim()) { $flags.Add('TEMPLATE_PRESENT') }
+    if ($fldHits | Where-Object { $_ -match $remote -or $_ -match '\\\\[A-Za-z0-9._-]+\\|https?://' }) { $flags.Add('FIELD_REMOTE') }
+    if ($fldHits | Where-Object { $_ -match '(?i)DDE' }) { $flags.Add('DDE') }
+    if ($counts['objlink'] -gt 0 -or $counts['objautlink'] -gt 0) { $flags.Add('LINKED_OBJECT') }
+    if ($counts['objupdate'] -gt 0)                      { $flags.Add('OBJ_AUTOUPDATE') }
+    if ($counts['objdata'] -gt 0 -or $counts['objemb'] -gt 0) { $flags.Add('EMBEDDED_OBJECT') }
+    if ($counts['mmodso'] -gt 0 -or $counts['datastore'] -gt 0) { $flags.Add('DATASOURCE') }
+    if ($counts['bin'] -gt 0)                            { $flags.Add('BIN_BLOCK_PARSE_INCOMPLETE') }
+    if ($oleU)                                           { $flags.Add('OLE_SUSPECT_STRINGS') }
+    foreach ($h in $hits) {
+        if ($h -match '^\\\\') { $flags.Add('UNC_REF') }
+        if ($h -match '^\\\\([^\\]+)\\' -or $h -match '(?i)^(https?|file)://([^/:]+)') {
+            $hn = ($Matches[$Matches.Count - 1] -replace '@.*$', '')
+            if ($hn -notmatch $InternalRegex -and $hn -notmatch '^(localhost|127\.)' -and $hn -notmatch $BenignHosts) {
+                $flags.Add('EXTERNAL_REF')
+            }
+        }
+        if ($h -match '@SSL|DavWWWRoot') { $flags.Add('WEBDAV_REF') }
+    }
+
+    $row = [ordered]@{
+        File = $f.FullName; SHA256 = (Get-FileHash $f.FullName -Algorithm SHA256).Hash
+        SizeBytes = $f.Length; FS_Modified = $f.LastWriteTimeUtc.ToString('u'); HeaderOK = $headerOk
+    }
+    foreach ($k in $cw) { $row[$k] = $counts[$k] }
+    $row['TemplateValue']  = $tmpl
+    $row['ObjClass']       = $cls
+    $row['FieldInstr']     = ($fldHits -join ' | ')
+    $row['ObjDataBytes']   = $objBytes
+    $row['OleHits']        = ($oleU -join ' | ')
+    $row['RawHits']        = ($hits -join ' | ')
+    $row['Flags']          = ($flags | Sort-Object -Unique) -join ','
+    [pscustomobject]$row
+}
+
+$results | Export-Csv -Path $OutCsv -NoTypeInformation -Encoding UTF8
+Write-Host ("Scanned {0} RTF files, {1} flagged. CSV: {2}" -f $results.Count, @($results | Where-Object Flags).Count, $OutCsv)
+$results | Where-Object Flags | Select-Object File, Flags, TemplateValue, ObjClass, RawHits | Format-Table -Wrap -AutoSize

@@ -13,13 +13,15 @@ A collection of standalone, **PowerShell 5.1–compatible** incident-response an
 
 ## Overall use
 
-The repo covers five common IR/triage workflows:
+The repo covers seven common IR/triage workflows:
 
 1. **Host baselining & drift detection** — snapshot a system and diff it against a known-good baseline.
 2. **Logon & authentication-failure investigation** — local and cross-DC logon activity, failed-logon analysis, spray/lockout heuristics.
 3. **Persistence & browser-extension review** — Chrome/Edge extension enumeration with store lookups; autoruns via Sysinternals.
 4. **Firewall change review** — timeline of firewall-rule modifications with risk scoring.
 5. **Live triage & Sysinternals orchestration** — Living-off-the-Land indicators and repeatable Sysinternals collection.
+6. **Static document & shortcut triage** — statically parse suspect `.lnk` / PDF / RTF / Office files for weaponization (never opens or executes them).
+7. **Fleet-wide IOC & persistence collection (WinRM)** — hunt analyst-supplied indicators and inventory persistence / LOLBin use across many hosts.
 
 ---
 
@@ -182,9 +184,39 @@ Investigate authentication failures locally and across DCs, with password-spray 
 
 ---
 
+## H. Static document & shortcut triage (no execution)
+
+Statically parse a single file or a whole folder tree and flag weaponization indicators (remote templates, DDE, OLE objects, embedded executables, LOLBin command lines, remote/UNC/WebDAV references, encoded-blob data carriers). **These never open, render, or execute the document — they read bytes only**, so they are safe to run against live samples on an isolated analysis host. Each takes `-Path` (file or folder, recursive) and shares `-InternalRegex` / `-BenignHosts` tuning so your own infrastructure isn't reported as external. Output is a CSV (plus a per-object CSV for `DeepScan-RTF`) and a flagged-only console table.
+
+| Script | Purpose |
+|---|---|
+| `Scan-Lnk.ps1` | Windows shortcut (`.lnk`) triage: resolves target / arguments / icon / working-dir (via `WScript.Shell`) and scans raw ASCII + UTF-16 strings. Flags `BAD_HEADER`, `REMOTE_ICON/TARGET/WORKDIR`, `LONG_ARGS`, `PADDED_ARGS`, `LOLBIN_ARGS`, `EXTERNAL_REF`. |
+| `Scan-PDF.ps1` | PDF triage: inflates streams, undoes `#xx` name obfuscation, counts risky keys (`/OpenAction`, `/AA`, `/Launch`, `/JavaScript`, `/EmbeddedFile`, `/GoToR`, `/SubmitForm`…). Flags `AUTO_ACTION`, `EXTERNAL_REF`, `HEX_UNC`, encrypted-scan-incomplete. |
+| `Scan-RTF.ps1` | RTF triage: decodes `\'hh` / `\uN` escapes, carves `\objdata` OLE blobs, inspects `\fldinst` and `\template`. Flags `TEMPLATE_REMOTE`, `FIELD_REMOTE`, `DDE`, `LINKED_OBJECT` / `EMBEDDED_OBJECT`, `OLE_SUSPECT_STRINGS`, `EXTERNAL_REF` / `WEBDAV_REF`. |
+| `DeepScan-RTF.ps1` | Deep RTF/OLE carver: parses the OLE1 wrapper (class/topic/item), identifies the native payload (PE / LNK / CFB / ZIP / nested-RTF / ELF), reads the CFB root CLSID, hashes every object, and can carve **inert** `.bin` copies (`-ExtractDir`). Use when `Scan-RTF` flags an embedded object. |
+| `Scan-Office.ps1` | OOXML & legacy-OLE Office triage (`.docx` / `.xlsm` / `.pptx` / `.doc`…): detects VBA & Excel-4 macros, ActiveX, embedded objects/executables, external/remote templates, OLE links, DDE, risky Excel formulas (`WEBSERVICE` / `EXEC` / `CALL`), data connections, very-hidden sheets, and **encoded / high-entropy data-carrier cells** (`ENCODED_DOMINANT` — dead-drop detection). |
+
+> `Scan-Lnk.ps1` needs Windows (uses the `WScript.Shell` COM object to read — not launch — shortcut properties). The other four are pure byte/XML parsing and run on PowerShell 5.1+ anywhere.
+
+---
+
+## I. Fleet collection & persistence / LOLBin inventory (WinRM)
+
+Run a **read-only** collector on each target over WinRM (`Invoke-Command`) and write one sub-folder per host plus fleet-wide CSVs on the central box. **Nothing is installed on the targets.** Each needs WinRM enabled and an account that is local administrator on the hosts. Pass targets via `-ComputerName` or `-ComputerListPath .\hosts.txt`, `-Credential` as required, and `-UseSSL` for HTTPS WinRM.
+
+| Script | Purpose |
+|---|---|
+| `Collect-SuspectArtefacts.ps1` | **IOC-driven** artefact collection. Hunt files by **name / wildcard** (`-FileName`, or `-IocListPath` as `name,sha256` lines) across all fixed drives (or `-HuntRoot`) with a fast **robocopy `/L`** search, hash every hit, and mark `-Sha256` matches **`CONFIRMED_SHA`** (name-only hits → `NAME_ONLY`); or pass explicit `-TargetFile` paths. Per hit: SHA256/SHA1/MD5, owner, MAC times, ADS / `Zone.Identifier`, signature, version info, `.collected` sample. Host-wide (generic): autostart registry (Run/RunOnce/Winlogon/Policies), staging & per-user Startup listings, Prefetch (keywords + IOC names), ShimCache (+ optional Amcache via VSS), USN lines, task XML, live process/network/DNS state, keyword-filtered event logs. `-IncludeRdpChecks` adds RDP/TermService hijack indicators. **Nothing is hard-coded** — supply your case IOCs. |
+| `Invoke-FleetFileScan.ps1` | Fleet-wide file-name & indicator hunt from a `files.txt` of names / wildcards / domains. Searches every fixed drive (or `-SearchRoot`) for matching files (hash, signature, `Zone.Identifier` download URL, running PIDs), Prefetch execution evidence for deleted payloads, persistence references (processes / services / tasks / Run keys), and domain indicators (DNS cache, hosts file, DNS Client log, PowerShell & browser history). |
+| `Invoke-LotLInventory.ps1` | Persistence & living-off-the-land inventory: scheduled tasks (signer / hash / referenced-script copies / XML), Run/RunOnce/Winlogon/IFEO/AppInit/LSA autostarts for the machine and **every user hive** (offline hives loaded read-only), startup folders, local GPO scripts, PowerShell profiles, WMI event subscriptions, BITS jobs, services & drivers, hidden task/service & accessibility-binary checks, Defender exclusions, hosts file, and recent tamper events — each scored **High / Medium / Low**. |
+
+**Common options:** `-ThrottleLimit`, `-RecentDays`, `-TimeoutMinutes`, `-UseSSL`. See each script's `.EXAMPLE` / `Get-Help` for the full parameter set.
+
+---
+
 ## Output
 
-Most scripts emit **HTML** (analyst review) plus optional **CSV** and **JSON** (pipeline/AI ingestion). Auth-suite reports are timestamped into a `reports/` folder.
+Most scripts emit **HTML** (analyst review) plus optional **CSV** and **JSON** (pipeline/AI ingestion). Auth-suite reports are timestamped into a `reports/` folder. The section H/I triage and collection scripts emit **CSV** (and carved **inert `.bin`** samples where requested).
 
 ## External IR tools referenced
 

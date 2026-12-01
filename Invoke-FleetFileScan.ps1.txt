@@ -1,0 +1,558 @@
+<#
+.SYNOPSIS
+    Fleet wide file name and indicator hunt over WinRM. Read only, nothing is installed on targets.
+
+.DESCRIPTION
+    Reads target hosts from hosts.txt and indicators from files.txt, then runs a read only collector
+    on every host in parallel through Invoke-Command. Results are written on the central system:
+    one folder per host plus fleet wide CSVs.
+
+    files.txt format: one indicator per line. Blank lines and lines starting with # are ignored.
+    Duplicates and trailing spaces are removed.
+      - File names and wildcards are matched against the file name only, case insensitive
+        (file.exe, agent_*.exe, go-build-*.*).
+      - A domain is detected automatically when the entry has no wildcard and ends in a common TLD
+        (updates.examplecorp.com). Force the type with a prefix, for example domain:name or file:name.
+
+    Per host it checks:
+      1. File hits: every fixed drive (or -SearchRoot) for matching file names. For each hit it records
+         path, size, UTC timestamps, owner, SHA256, MD5, signature, version info, Zone.Identifier
+         (download URL) and the PIDs of any running process using that image.
+      2. Prefetch: execution evidence for matching executables, even if the file has been deleted.
+      3. References: running processes, services, scheduled task actions and Run/RunOnce values
+         (machine and loaded user hives) that mention a matching name. Catches deleted payloads that
+         still have persistence.
+      4. Domains: DNS client cache, hosts file, DNS Client operational log, and a string search of
+         PowerShell history, browser history files and scheduled task XML.
+
+    Nothing is written to the targets. The collector runs at below normal priority.
+    Targets need WinRM enabled and an account that is a local administrator.
+
+.EXAMPLE
+    .\Invoke-FleetFileScan.ps1 -ComputerListPath .\hosts.txt -FileListPath .\files.txt -OutputRoot D:\IR\FileScan
+
+.EXAMPLE
+    .\Invoke-FleetFileScan.ps1 -ComputerName PC01,PC02 -Credential (Get-Credential) -SearchRoot C:\Users,C:\ProgramData,C:\Windows\Temp -SkipHash
+#>
+[CmdletBinding()]
+param(
+    [string[]]$ComputerName,
+    [string]$ComputerListPath,
+    [string]$FileListPath = '.\files.txt',
+    [string]$OutputRoot = (Join-Path (Get-Location).Path 'FleetFileScan'),
+    [System.Management.Automation.PSCredential]$Credential,
+    [string[]]$SearchRoot,
+    [string[]]$ExcludePath,
+    [int]$ThrottleLimit = 10,
+    [int]$MaxHashSizeMB = 512,
+    [int]$MaxContentScanMB = 512,
+    [int]$RecentDays = 30,
+    [int]$TimeoutMinutes = 90,
+    [switch]$UseSSL,
+    [switch]$SkipHash,
+    [switch]$SkipContentSearch,
+    [switch]$SkipPrefetch,
+    [switch]$SkipReferences
+)
+
+$ScriptVersion = '1.0'
+
+#region Collector (runs on each target, read only)
+$collector = {
+    param($Opts)
+    $ErrorActionPreference = 'SilentlyContinue'
+    $ProgressPreference    = 'SilentlyContinue'
+    $t0 = Get-Date
+    try { (Get-Process -Id $PID).PriorityClass = 'BelowNormal' } catch {}
+
+    $G = 'System.Collections.Generic.List[object]'
+    $fileHits = New-Object $G; $domHits = New-Object $G; $refHits = New-Object $G; $pfHits = New-Object $G
+    $notes    = New-Object 'System.Collections.Generic.List[string]'
+    $stats    = @{ Dirs = 0; Files = 0; DirErrors = 0 }
+    $hostName = $env:COMPUTERNAME
+
+    function Fmt([datetime]$d) { if ($d.Year -lt 1700) { return '' }; $d.ToUniversalTime().ToString('s') + 'Z' }
+
+    # name matching: exact names in a hashtable, wildcards in WildcardPattern objects
+    $exact = @{}; $wild = New-Object $G
+    foreach ($p in $Opts.FilePatterns) {
+        if ($p -match '[\*\?\[]') {
+            $wild.Add([pscustomobject]@{ Pattern = $p; Matcher = (New-Object System.Management.Automation.WildcardPattern($p, [System.Management.Automation.WildcardOptions]::IgnoreCase)) })
+        } else { $exact[$p.ToLowerInvariant()] = $p }
+    }
+    function Find-NamePattern([string]$Name) {
+        $lc = $Name.ToLowerInvariant()
+        if ($exact.ContainsKey($lc)) { return $exact[$lc] }
+        foreach ($w in $wild) { if ($w.Matcher.IsMatch($Name)) { return $w.Pattern } }
+        return $null
+    }
+
+    # regexes used to spot a file name inside command lines, task actions, service paths and registry values
+    $refRx = New-Object $G
+    foreach ($p in $Opts.FilePatterns) {
+        $body = [regex]::Escape($p).Replace('\*', '[^\\/\s"'']*').Replace('\?', '[^\\/\s"'']')
+        $rx = '(?i)(?:^|[\\/\s"''=,;])' + $body + '(?=$|[\s"'',;])'
+        $refRx.Add([pscustomobject]@{ Pattern = $p; Rx = (New-Object System.Text.RegularExpressions.Regex($rx)) })
+    }
+    function Find-RefPattern([string]$Text) {
+        if (-not $Text) { return $null }
+        foreach ($r in $refRx) { if ($r.Rx.IsMatch($Text)) { return $r.Pattern } }
+        return $null
+    }
+
+    function Get-FileDigests([string]$Path, [int64]$MaxBytes) {
+        $r = @{ SHA256 = ''; MD5 = ''; Note = '' }
+        $fs = $null
+        try {
+            $len = (New-Object System.IO.FileInfo($Path)).Length
+            if ($len -gt $MaxBytes) { $r.Note = 'HashSkippedTooLarge'; return $r }
+            $fs  = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]'ReadWrite,Delete'))
+            $sha = [System.Security.Cryptography.SHA256]::Create()
+            $md5 = $null; try { $md5 = [System.Security.Cryptography.MD5]::Create() } catch {}
+            $buf = New-Object byte[] 1048576
+            while (($n = $fs.Read($buf, 0, $buf.Length)) -gt 0) {
+                [void]$sha.TransformBlock($buf, 0, $n, $null, 0)
+                if ($md5) { [void]$md5.TransformBlock($buf, 0, $n, $null, 0) }
+            }
+            [void]$sha.TransformFinalBlock($buf, 0, 0)
+            $r.SHA256 = ([BitConverter]::ToString($sha.Hash)).Replace('-', '')
+            if ($md5) { [void]$md5.TransformFinalBlock($buf, 0, 0); $r.MD5 = ([BitConverter]::ToString($md5.Hash)).Replace('-', '') }
+        } catch { $r.Note = 'HashFailed: ' + $_.Exception.Message }
+        finally { if ($fs) { $fs.Dispose() } }
+        return $r
+    }
+
+    function Get-ZoneInfo([string]$Path) {
+        $o = @{ ZoneId = ''; ReferrerUrl = ''; HostUrl = '' }
+        try {
+            $z = Get-Content -LiteralPath $Path -Stream Zone.Identifier -ErrorAction Stop | Out-String
+            if ($z -match 'ZoneId=(\d+)')        { $o.ZoneId = $Matches[1] }
+            if ($z -match 'ReferrerUrl=([^\r\n]+)') { $o.ReferrerUrl = $Matches[1].Trim() }
+            if ($z -match 'HostUrl=([^\r\n]+)')     { $o.HostUrl = $Matches[1].Trim() }
+        } catch {}
+        return $o
+    }
+
+    #region 1. Walk the disks once and collect name matches
+    $roots = New-Object 'System.Collections.Generic.List[string]'
+    if ($Opts.SearchRoots -and @($Opts.SearchRoots).Count -gt 0) {
+        foreach ($r in $Opts.SearchRoots) { if (Test-Path -LiteralPath $r) { $roots.Add([string]$r) } else { $notes.Add("SearchRoot not found: $r") } }
+    } else {
+        foreach ($d in [System.IO.DriveInfo]::GetDrives()) { if ($d.DriveType -eq 'Fixed' -and $d.IsReady) { $roots.Add($d.RootDirectory.FullName) } }
+    }
+    $excl = @(); foreach ($x in @($Opts.ExcludePaths)) { if ($x) { $excl += ([string]$x).TrimEnd('\').ToLowerInvariant() } }
+
+    $candidates = New-Object $G
+    $stack = New-Object 'System.Collections.Generic.Stack[string]'
+    foreach ($r in $roots) { $stack.Push($r) }
+    while ($stack.Count -gt 0) {
+        $dir = $stack.Pop()
+        $stats.Dirs++
+        $files = $null
+        try { $files = [System.IO.Directory]::GetFiles($dir) } catch { $stats.DirErrors++ }
+        foreach ($f in $files) {
+            $stats.Files++
+            $hp = Find-NamePattern ([System.IO.Path]::GetFileName($f))
+            if ($hp) { $candidates.Add([pscustomobject]@{ Path = $f; Pattern = $hp }) }
+        }
+        $subs = $null
+        try { $subs = [System.IO.Directory]::GetDirectories($dir) } catch { $stats.DirErrors++ }
+        foreach ($s in $subs) {
+            try { if (([System.IO.File]::GetAttributes($s) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue } } catch { continue }
+            $skip = $false
+            if ($excl.Count -gt 0) { $sl = $s.ToLowerInvariant(); foreach ($x in $excl) { if ($sl -eq $x -or $sl.StartsWith($x + '\')) { $skip = $true; break } } }
+            if (-not $skip) { $stack.Push($s) }
+        }
+    }
+
+    $procs = @(Get-CimInstance Win32_Process | Select-Object ProcessId, Name, ExecutablePath, CommandLine)
+    $procByPath = @{}
+    foreach ($p in $procs) {
+        if ($p.ExecutablePath) {
+            $k = $p.ExecutablePath.ToLowerInvariant()
+            if (-not $procByPath.ContainsKey($k)) { $procByPath[$k] = New-Object $G }
+            $procByPath[$k].Add($p.ProcessId)
+        }
+    }
+
+    foreach ($c in $candidates) {
+        $p = $c.Path
+        $fi = $null; try { $fi = New-Object System.IO.FileInfo($p) } catch {}
+        $dg = @{ SHA256 = ''; MD5 = ''; Note = 'HashSkipped' }
+        if (-not $Opts.SkipHash) { $dg = Get-FileDigests $p ([int64]$Opts.MaxHashSizeMB * 1MB) }
+        $sigStatus = ''; $signer = ''
+        $ext = [System.IO.Path]::GetExtension($p).ToLowerInvariant()
+        if (@('.exe', '.dll', '.sys', '.ocx', '.scr', '.msi', '.ps1') -contains $ext) {
+            $sig = Get-AuthenticodeSignature -LiteralPath $p
+            if ($sig) { $sigStatus = [string]$sig.Status; if ($sig.SignerCertificate) { $signer = $sig.SignerCertificate.Subject } }
+        }
+        $vi = $null; try { $vi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($p) } catch {}
+        $owner = ''; try { $owner = (Get-Acl -LiteralPath $p).Owner } catch {}
+        $z = Get-ZoneInfo $p
+        $runPids = ''; $k = $p.ToLowerInvariant(); if ($procByPath.ContainsKey($k)) { $runPids = ($procByPath[$k] -join ';') }
+        $fileHits.Add([pscustomobject][ordered]@{
+            Host = $hostName; Pattern = $c.Pattern; Path = $p; Name = [System.IO.Path]::GetFileName($p)
+            SizeBytes = $(if ($fi) { $fi.Length } else { '' })
+            CreatedUtc = $(if ($fi) { Fmt $fi.CreationTimeUtc } else { '' })
+            ModifiedUtc = $(if ($fi) { Fmt $fi.LastWriteTimeUtc } else { '' })
+            AccessedUtc = $(if ($fi) { Fmt $fi.LastAccessTimeUtc } else { '' })
+            Attributes = $(if ($fi) { [string]$fi.Attributes } else { '' })
+            Owner = $owner; SHA256 = $dg.SHA256; MD5 = $dg.MD5; HashNote = $dg.Note
+            SigStatus = $sigStatus; Signer = $signer
+            OriginalFilename = $(if ($vi) { $vi.OriginalFilename } else { '' })
+            CompanyName = $(if ($vi) { $vi.CompanyName } else { '' })
+            FileDescription = $(if ($vi) { $vi.FileDescription } else { '' })
+            ZoneId = $z.ZoneId; ReferrerUrl = $z.ReferrerUrl; HostUrl = $z.HostUrl
+            RunningPIDs = $runPids
+        })
+    }
+    #endregion
+
+    #region 2. Prefetch (execution evidence, survives file deletion)
+    if (-not $Opts.SkipPrefetch) {
+        $pfDir = Join-Path $env:SystemRoot 'Prefetch'
+        $pfFiles = @(); if (Test-Path -LiteralPath $pfDir) { $pfFiles = @(Get-ChildItem -LiteralPath $pfDir -Filter '*.pf' -Force) }
+        if ($pfFiles.Count -eq 0) { $notes.Add('Prefetch folder missing or empty (disabled or not a workstation), so no execution evidence from Prefetch') }
+        foreach ($pf in $pfFiles) {
+            $base = $pf.BaseName; $idx = $base.LastIndexOf('-')
+            if ($idx -lt 1) { continue }
+            $exeName = $base.Substring(0, $idx)
+            $hp = Find-NamePattern $exeName
+            if ($hp) {
+                $pfHits.Add([pscustomobject][ordered]@{
+                    Host = $hostName; Pattern = $hp; Executable = $exeName; PrefetchFile = $pf.Name
+                    FirstRunApproxUtc = (Fmt $pf.CreationTimeUtc); LastRunApproxUtc = (Fmt $pf.LastWriteTimeUtc)
+                })
+            }
+        }
+    }
+    #endregion
+
+    #region 3. References in processes, services, tasks and Run keys
+    if (-not $Opts.SkipReferences) {
+        foreach ($p in $procs) {
+            $hp = Find-RefPattern ($p.Name + ' ' + $p.ExecutablePath + ' ' + $p.CommandLine)
+            if ($hp) { $refHits.Add([pscustomobject][ordered]@{ Host = $hostName; Source = 'Process'; Item = ('PID ' + $p.ProcessId + ' ' + $p.Name); Pattern = $hp; Detail = $p.CommandLine }) }
+        }
+        foreach ($s in @(Get-CimInstance Win32_Service)) {
+            $hp = Find-RefPattern ($s.Name + ' ' + $s.PathName)
+            if ($hp) { $refHits.Add([pscustomobject][ordered]@{ Host = $hostName; Source = 'Service'; Item = $s.Name; Pattern = $hp; Detail = ($s.PathName + ' | ' + $s.State + ' | ' + $s.StartMode) }) }
+        }
+        foreach ($t in @(Get-ScheduledTask)) {
+            foreach ($a in @($t.Actions)) {
+                $txt = ([string]$a.Execute + ' ' + [string]$a.Arguments).Trim()
+                $hp = Find-RefPattern $txt
+                if ($hp) { $refHits.Add([pscustomobject][ordered]@{ Host = $hostName; Source = 'ScheduledTask'; Item = ($t.TaskPath + $t.TaskName); Pattern = $hp; Detail = ($txt + ' | ' + $t.State) }) }
+            }
+        }
+        $runKeys = @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run', 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run')
+        foreach ($h in @(Get-ChildItem 'Registry::HKEY_USERS')) {
+            if ($h.PSChildName -match '_Classes$') { continue }
+            $runKeys += ('Registry::HKEY_USERS\' + $h.PSChildName + '\Software\Microsoft\Windows\CurrentVersion\Run')
+            $runKeys += ('Registry::HKEY_USERS\' + $h.PSChildName + '\Software\Microsoft\Windows\CurrentVersion\RunOnce')
+        }
+        foreach ($rk in $runKeys) {
+            $props = Get-ItemProperty -LiteralPath $rk
+            if (-not $props) { continue }
+            foreach ($m in $props.PSObject.Properties) {
+                if (@('PSPath', 'PSParentPath', 'PSChildName', 'PSDrive', 'PSProvider') -contains $m.Name) { continue }
+                $hp = Find-RefPattern ($m.Name + ' ' + [string]$m.Value)
+                if ($hp) { $refHits.Add([pscustomobject][ordered]@{ Host = $hostName; Source = 'RunKey'; Item = ($rk + '\' + $m.Name); Pattern = $hp; Detail = [string]$m.Value }) }
+            }
+        }
+        $notes.Add('Run keys were checked for machine and currently loaded user hives only. Users who are not logged on are not covered.')
+    }
+    #endregion
+
+    #region 4. Domain indicators
+    $domains = @($Opts.Domains)
+    if ($domains.Count -gt 0) {
+        $dc = @(Get-DnsClientCache)
+        foreach ($e in $dc) {
+            $txt = (([string]$e.Entry) + ' ' + ([string]$e.Data)).ToLowerInvariant()
+            foreach ($d in $domains) {
+                if ($txt.Contains($d)) { $domHits.Add([pscustomobject][ordered]@{ Host = $hostName; Source = 'DnsClientCache'; Domain = $d; Item = [string]$e.Entry; Detail = ('Type=' + $e.Type + ' Data=' + $e.Data + ' TTL=' + $e.TimeToLive); TimeUtc = '' }) }
+            }
+        }
+        $hostsPath = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
+        foreach ($line in @(Get-Content -LiteralPath $hostsPath)) {
+            $l = ([string]$line).Trim()
+            if (-not $l -or $l.StartsWith('#')) { continue }
+            foreach ($d in $domains) { if ($l.ToLowerInvariant().Contains($d)) { $domHits.Add([pscustomobject][ordered]@{ Host = $hostName; Source = 'HostsFile'; Domain = $d; Item = $hostsPath; Detail = $l; TimeUtc = '' }) } }
+        }
+        try {
+            $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-DNS-Client/Operational'; StartTime = (Get-Date).AddDays(-1 * [int]$Opts.RecentDays) } -MaxEvents 50000 -ErrorAction Stop)
+            foreach ($e in $ev) {
+                $msg = [string]$e.Message; if (-not $msg) { continue }
+                $ml = $msg.ToLowerInvariant()
+                foreach ($d in $domains) {
+                    if ($ml.Contains($d)) { $domHits.Add([pscustomobject][ordered]@{ Host = $hostName; Source = 'DnsClientLog'; Domain = $d; Item = ('EventId ' + $e.Id); Detail = ($msg -replace '\s+', ' '); TimeUtc = (Fmt $e.TimeCreated) }) }
+                }
+            }
+        } catch {
+            if ($_.Exception.Message -notmatch 'No events were found') { $notes.Add('DNS Client operational log unavailable or disabled: ' + $_.Exception.Message) }
+        }
+
+        if (-not $Opts.SkipContentSearch) {
+            # byte level search, ASCII/UTF-8 and UTF-16LE variants of each domain, shared read so locked files still open
+            $variants = @{}
+            foreach ($d in $domains) { $variants[$d] = $d; $variants[($d.ToCharArray() -join [string][char]0)] = $d }
+            $maxNeedle = ($variants.Keys | ForEach-Object { $_.Length } | Measure-Object -Maximum).Maximum
+            $latin1 = [System.Text.Encoding]::GetEncoding(28591)
+            function Find-InFile([string]$Path) {
+                $found = @{}; $fs = $null
+                try {
+                    $fs = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]'ReadWrite,Delete'))
+                    if ($fs.Length -gt ([int64]$Opts.MaxContentScanMB * 1MB)) { $notes.Add("Content search skipped, file too large: $Path"); return @() }
+                    $buf = New-Object byte[] (8MB); $carry = ''
+                    while (($n = $fs.Read($buf, 0, $buf.Length)) -gt 0) {
+                        $text = $carry + $latin1.GetString($buf, 0, $n)
+                        foreach ($v in $variants.Keys) { if ($text.IndexOf($v, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $found[$variants[$v]] = $true } }
+                        if ($text.Length -ge $maxNeedle) { $carry = $text.Substring($text.Length - ($maxNeedle - 1)) } else { $carry = $text }
+                    }
+                } catch { $notes.Add("Content search could not read (locked or no access): $Path") }
+                finally { if ($fs) { $fs.Dispose() } }
+                return @($found.Keys)
+            }
+            $targets = New-Object 'System.Collections.Generic.List[string]'
+            foreach ($f in @(Get-ChildItem -LiteralPath (Join-Path $env:SystemRoot 'System32\Tasks') -Recurse -File -Force)) { $targets.Add($f.FullName) }
+            foreach ($u in @(Get-ChildItem -LiteralPath (Join-Path $env:SystemDrive 'Users') -Directory -Force)) {
+                $up = $u.FullName
+                $cand = @(
+                    (Join-Path $up 'AppData\Roaming\Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt')
+                )
+                foreach ($x in $cand) { if (Test-Path -LiteralPath $x) { $targets.Add($x) } }
+                foreach ($b in @('AppData\Local\Google\Chrome\User Data', 'AppData\Local\Microsoft\Edge\User Data', 'AppData\Local\BraveSoftware\Brave-Browser\User Data')) {
+                    $root = Join-Path $up $b
+                    if (Test-Path -LiteralPath $root) {
+                        foreach ($pr in @(Get-ChildItem -LiteralPath $root -Directory -Force | Where-Object { $_.Name -eq 'Default' -or $_.Name -like 'Profile *' })) {
+                            $hf = Join-Path $pr.FullName 'History'; if (Test-Path -LiteralPath $hf) { $targets.Add($hf) }
+                        }
+                    }
+                }
+                $ff = Join-Path $up 'AppData\Roaming\Mozilla\Firefox\Profiles'
+                if (Test-Path -LiteralPath $ff) {
+                    foreach ($pr in @(Get-ChildItem -LiteralPath $ff -Directory -Force)) { $pl = Join-Path $pr.FullName 'places.sqlite'; if (Test-Path -LiteralPath $pl) { $targets.Add($pl) } }
+                }
+            }
+            foreach ($t in $targets) {
+                foreach ($d in @(Find-InFile $t)) {
+                    $domHits.Add([pscustomobject][ordered]@{ Host = $hostName; Source = 'FileContent'; Domain = $d; Item = $t; Detail = 'String found in file'; TimeUtc = '' })
+                }
+            }
+        }
+    }
+    #endregion
+
+    $osCap = ''; try { $osCap = (Get-CimInstance Win32_OperatingSystem).Caption } catch {}
+    [pscustomobject]@{
+        ComputerName = $hostName
+        OS           = $osCap
+        ScanStartUtc = (Fmt $t0)
+        ScanEndUtc   = (Fmt (Get-Date))
+        DurationSec  = [int]((Get-Date) - $t0).TotalSeconds
+        Roots        = ($roots -join ';')
+        DirsScanned  = $stats.Dirs
+        FilesScanned = $stats.Files
+        DirErrors    = $stats.DirErrors
+        FileHits     = $fileHits.ToArray()
+        PrefetchHits = $pfHits.ToArray()
+        RefHits      = $refHits.ToArray()
+        DomainHits   = $domHits.ToArray()
+        Notes        = $notes.ToArray()
+    }
+}
+#endregion
+
+#region Central side
+function Read-ListFile([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { throw "List file not found: $Path" }
+    $seen = @{}; $out = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($line in (Get-Content -LiteralPath $Path)) {
+        $t = (([string]$line) -replace '\s+#.*$', '').Trim()
+        if (-not $t -or $t.StartsWith('#')) { continue }
+        $k = $t.ToLowerInvariant()
+        if ($seen.ContainsKey($k)) { continue }
+        $seen[$k] = $true; $out.Add($t)
+    }
+    return $out.ToArray()
+}
+
+# targets
+$rawTargets = New-Object 'System.Collections.Generic.List[string]'
+if ($ComputerName) { foreach ($c in $ComputerName) { $rawTargets.Add($c) } }
+if ($ComputerListPath) { foreach ($c in @(Read-ListFile $ComputerListPath)) { $rawTargets.Add($c) } }
+elseif (-not $ComputerName) {
+    if (Test-Path -LiteralPath '.\hosts.txt') { foreach ($c in @(Read-ListFile '.\hosts.txt')) { $rawTargets.Add($c) } }
+    else { throw 'No targets. Use -ComputerName, -ComputerListPath, or put a hosts.txt in the current folder.' }
+}
+$seenT = @{}; $targets = New-Object 'System.Collections.Generic.List[string]'
+foreach ($c in $rawTargets) { $t = ([string]$c).Trim(); if ($t -and -not $seenT.ContainsKey($t.ToLowerInvariant())) { $seenT[$t.ToLowerInvariant()] = $true; $targets.Add($t) } }
+if ($targets.Count -eq 0) { throw 'Target list is empty.' }
+
+# indicators
+$domainTlds = 'com', 'net', 'org', 'info', 'biz', 'io', 'ru', 'cn', 'xyz', 'top', 'cc', 'su', 'me', 'ca', 'us', 'uk', 'de', 'online', 'site', 'pw', 'tk', 'ws'
+$filePatterns = New-Object 'System.Collections.Generic.List[string]'
+$domains      = New-Object 'System.Collections.Generic.List[string]'
+foreach ($e in @(Read-ListFile $FileListPath)) {
+    $kind = $null; $val = $e
+    if ($e -match '(?i)^domain:\s*(.+)$')    { $kind = 'D'; $val = $Matches[1].Trim() }
+    elseif ($e -match '(?i)^file:\s*(.+)$')  { $kind = 'F'; $val = $Matches[1].Trim() }
+    elseif ($e -notmatch '[\*\?\[\\/]' -and $e -match '(?i)^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$') {
+        if ($domainTlds -contains $e.Substring($e.LastIndexOf('.') + 1).ToLowerInvariant()) { $kind = 'D' }
+    }
+    if (-not $kind) { $kind = 'F' }
+    if ($kind -eq 'D') {
+        $val = (($val -replace '(?i)^https?://', '') -replace '[/:?#].*$', '').ToLowerInvariant()
+        if ($val -and -not $domains.Contains($val)) { $domains.Add($val) }
+    } else {
+        if ($val -match '[\\/]') { Write-Warning "Entry '$val' has a path. Only the file name is matched."; $val = [System.IO.Path]::GetFileName($val) }
+        if ($val -and -not ($filePatterns | Where-Object { $_ -ieq $val })) { $filePatterns.Add($val) }
+    }
+}
+if ($filePatterns.Count -eq 0 -and $domains.Count -eq 0) { throw "No usable indicators in $FileListPath" }
+
+$startUtc = (Get-Date).ToUniversalTime()
+$runDir = Join-Path $OutputRoot ('Run_' + $startUtc.ToString('yyyyMMdd_HHmmss') + 'Z')
+New-Item -ItemType Directory -Path $runDir -Force | Out-Null
+
+$cfg = @(
+    "Invoke-FleetFileScan $ScriptVersion"
+    "Started (UTC): $($startUtc.ToString('s'))Z"
+    "Run by: $env:USERDOMAIN\$env:USERNAME on $env:COMPUTERNAME"
+    "Targets ($($targets.Count)): $($targets -join ', ')"
+    "File name indicators ($($filePatterns.Count)): $($filePatterns -join ', ')"
+    "Domain indicators ($($domains.Count)): $($domains -join ', ')"
+    "SearchRoot: $(if ($SearchRoot) { $SearchRoot -join ', ' } else { 'all fixed drives' })"
+)
+$cfg | Out-File -LiteralPath (Join-Path $runDir 'ScanConfig.txt') -Encoding ascii
+
+Write-Host ("Targets: {0}   File indicators: {1}   Domain indicators: {2}" -f $targets.Count, $filePatterns.Count, $domains.Count)
+Write-Host "Output: $runDir"
+
+$opts = @{
+    FilePatterns     = [string[]]$filePatterns.ToArray()
+    Domains          = [string[]]$domains.ToArray()
+    SearchRoots      = [string[]]@($SearchRoot | Where-Object { $_ })
+    ExcludePaths     = [string[]]@($ExcludePath | Where-Object { $_ })
+    MaxHashSizeMB    = $MaxHashSizeMB
+    MaxContentScanMB = $MaxContentScanMB
+    RecentDays       = $RecentDays
+    SkipHash         = [bool]$SkipHash
+    SkipContentSearch = [bool]$SkipContentSearch
+    SkipPrefetch     = [bool]$SkipPrefetch
+    SkipReferences   = [bool]$SkipReferences
+}
+
+$icParams = @{
+    ComputerName  = $targets.ToArray()
+    ScriptBlock   = $collector
+    ArgumentList  = (, $opts)
+    ThrottleLimit = $ThrottleLimit
+    SessionOption = (New-PSSessionOption -OpenTimeout 30000 -CancelTimeout 30000)
+    AsJob         = $true
+    ErrorAction   = 'SilentlyContinue'
+}
+if ($Credential) { $icParams.Credential = $Credential }
+if ($UseSSL)     { $icParams.UseSSL = $true }
+$job = Invoke-Command @icParams
+
+$allFile = New-Object 'System.Collections.Generic.List[object]'
+$allPf   = New-Object 'System.Collections.Generic.List[object]'
+$allRef  = New-Object 'System.Collections.Generic.List[object]'
+$allDom  = New-Object 'System.Collections.Generic.List[object]'
+$status  = New-Object 'System.Collections.Generic.List[object]'
+$done    = @{}
+
+function Add-TargetColumn($Rows, [string]$Target) {
+    foreach ($r in @($Rows)) {
+        if (-not $r) { continue }
+        $o = [ordered]@{ Target = $Target }
+        foreach ($p in $r.PSObject.Properties) { $o[$p.Name] = $p.Value }
+        [pscustomobject]$o
+    }
+}
+
+function Complete-Child($child) {
+    $loc = [string]$child.Location
+    $safe = $loc -replace '[^A-Za-z0-9._-]', '_'
+    $state = [string]$child.State
+    $reason = ''
+    $res = $null
+    if ($state -eq 'Completed') {
+        $raw = @(Receive-Job -Job $child -ErrorAction SilentlyContinue)
+        $res = @($raw | Where-Object { $_.PSObject.Properties['DirsScanned'] }) | Select-Object -Last 1
+        if (-not $res) { $state = 'NoResult'; $reason = 'Job completed but returned no data' }
+    } else {
+        if ($child.JobStateInfo.Reason) { $reason = $child.JobStateInfo.Reason.Message }
+        Receive-Job -Job $child -ErrorAction SilentlyContinue | Out-Null
+    }
+    $row = [ordered]@{ Target = $loc; State = $state; Detail = $reason; ComputerName = ''; DurationSec = ''; FilesScanned = ''; FileHits = 0; PrefetchHits = 0; RefHits = 0; DomainHits = 0 }
+    if ($res) {
+        $dir = Join-Path $runDir $safe
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        $fh = @(Add-TargetColumn $res.FileHits $loc);     $ph = @(Add-TargetColumn $res.PrefetchHits $loc)
+        $rh = @(Add-TargetColumn $res.RefHits $loc);      $dh = @(Add-TargetColumn $res.DomainHits $loc)
+        if ($fh.Count) { $fh | Export-Csv -LiteralPath (Join-Path $dir 'FileHits.csv') -NoTypeInformation; $fh | ForEach-Object { $allFile.Add($_) } }
+        if ($ph.Count) { $ph | Export-Csv -LiteralPath (Join-Path $dir 'PrefetchHits.csv') -NoTypeInformation; $ph | ForEach-Object { $allPf.Add($_) } }
+        if ($rh.Count) { $rh | Export-Csv -LiteralPath (Join-Path $dir 'ReferenceHits.csv') -NoTypeInformation; $rh | ForEach-Object { $allRef.Add($_) } }
+        if ($dh.Count) { $dh | Export-Csv -LiteralPath (Join-Path $dir 'DomainHits.csv') -NoTypeInformation; $dh | ForEach-Object { $allDom.Add($_) } }
+        $sum = New-Object 'System.Collections.Generic.List[string]'
+        $sum.Add("Host: $($res.ComputerName)  ($loc)"); $sum.Add("OS: $($res.OS)")
+        $sum.Add("Scan: $($res.ScanStartUtc) to $($res.ScanEndUtc), $($res.DurationSec) s")
+        $sum.Add("Roots: $($res.Roots)"); $sum.Add("Directories: $($res.DirsScanned)   Files: $($res.FilesScanned)   Unreadable directories: $($res.DirErrors)")
+        $sum.Add("File hits: $($fh.Count)   Prefetch hits: $($ph.Count)   Reference hits: $($rh.Count)   Domain hits: $($dh.Count)")
+        foreach ($x in $fh) { $sum.Add(("FILE  {0}  [{1}]  sha256={2}  modified={3}" -f $x.Path, $x.Pattern, $x.SHA256, $x.ModifiedUtc)) }
+        foreach ($x in $ph) { $sum.Add(("PREFETCH  {0}  last run approx {1}" -f $x.Executable, $x.LastRunApproxUtc)) }
+        foreach ($x in $rh) { $sum.Add(("REF  {0}  {1}  {2}" -f $x.Source, $x.Item, $x.Detail)) }
+        foreach ($x in $dh) { $sum.Add(("DOMAIN  {0}  {1}  {2}" -f $x.Source, $x.Domain, $x.Item)) }
+        foreach ($n in @($res.Notes)) { $sum.Add("NOTE  $n") }
+        $sum | Out-File -LiteralPath (Join-Path $dir 'Summary.txt') -Encoding ascii
+        $row.ComputerName = $res.ComputerName; $row.DurationSec = $res.DurationSec; $row.FilesScanned = $res.FilesScanned
+        $row.FileHits = $fh.Count; $row.PrefetchHits = $ph.Count; $row.RefHits = $rh.Count; $row.DomainHits = $dh.Count
+    }
+    $status.Add([pscustomobject]$row)
+    $done[$child.Id] = $true
+}
+
+$deadline = (Get-Date).AddMinutes($TimeoutMinutes)
+while ($true) {
+    foreach ($ch in @($job.ChildJobs)) {
+        if (-not $done.ContainsKey($ch.Id) -and (@('Running', 'NotStarted') -notcontains [string]$ch.State)) { Complete-Child $ch }
+    }
+    $total = @($job.ChildJobs).Count
+    Write-Progress -Activity 'Fleet file scan' -Status ("{0} of {1} hosts finished" -f $done.Count, $total) -PercentComplete $(if ($total) { [int](100 * $done.Count / $total) } else { 0 })
+    if ($done.Count -ge $total) { break }
+    if ((Get-Date) -gt $deadline) { break }
+    Start-Sleep -Seconds 5
+}
+foreach ($ch in @($job.ChildJobs)) {
+    if (-not $done.ContainsKey($ch.Id)) {
+        Stop-Job -Job $ch -ErrorAction SilentlyContinue
+        $status.Add([pscustomobject][ordered]@{ Target = [string]$ch.Location; State = 'TimedOut'; Detail = "Not finished after $TimeoutMinutes minutes"; ComputerName = ''; DurationSec = ''; FilesScanned = ''; FileHits = 0; PrefetchHits = 0; RefHits = 0; DomainHits = 0 })
+        $done[$ch.Id] = $true
+    }
+}
+Write-Progress -Activity 'Fleet file scan' -Completed
+Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
+
+$status | Sort-Object Target | Export-Csv -LiteralPath (Join-Path $runDir 'ScanStatus.csv') -NoTypeInformation
+if ($allFile.Count) { $allFile | Export-Csv -LiteralPath (Join-Path $runDir 'AllFileHits.csv') -NoTypeInformation }
+if ($allPf.Count)   { $allPf   | Export-Csv -LiteralPath (Join-Path $runDir 'AllPrefetchHits.csv') -NoTypeInformation }
+if ($allRef.Count)  { $allRef  | Export-Csv -LiteralPath (Join-Path $runDir 'AllReferenceHits.csv') -NoTypeInformation }
+if ($allDom.Count)  { $allDom  | Export-Csv -LiteralPath (Join-Path $runDir 'AllDomainHits.csv') -NoTypeInformation }
+
+$ok = @($status | Where-Object { $_.State -eq 'Completed' }).Count
+Write-Host ''
+Write-Host ("Hosts targeted: {0}   completed: {1}   failed or timed out: {2}" -f $targets.Count, $ok, ($targets.Count - $ok))
+$hitHosts = @($status | Where-Object { ($_.FileHits + $_.PrefetchHits + $_.RefHits + $_.DomainHits) -gt 0 })
+Write-Host ("Hosts with any hit: {0}" -f $hitHosts.Count)
+if ($hitHosts.Count) { $hitHosts | Format-Table Target, FileHits, PrefetchHits, RefHits, DomainHits -AutoSize }
+if ($allFile.Count) {
+    Write-Host 'File hits by SHA256 (same hash on many hosts means one payload):'
+    $allFile | Group-Object SHA256, Name | Sort-Object Count -Descending | Select-Object Count, Name | Format-Table -AutoSize
+}
+$bad = @($status | Where-Object { $_.State -ne 'Completed' })
+if ($bad.Count) { Write-Host 'Hosts that did not complete (see ScanStatus.csv for the reason):'; $bad | Format-Table Target, State, Detail -AutoSize -Wrap }
+Write-Host "Results: $runDir"
+#endregion

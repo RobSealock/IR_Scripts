@@ -1,0 +1,451 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Generic, IOC-driven artefact collection across many Windows hosts over WinRM. Hunt suspect
+    files by name (plus optional SHA-256 confirmation) with a fast robocopy search, collect full
+    forensic detail on every hit, and inventory host persistence. Read-only on targets.
+
+.DESCRIPTION
+    For each host (local, or remote via Invoke-Command) the read-only collector:
+      - Hunts files by name / wildcard across all fixed drives (or -HuntRoot) using robocopy in
+        list mode (/L) - far faster and more fault-tolerant than Get-ChildItem -Recurse - then
+        hashes each hit. If -Sha256 values are supplied, matching hits are marked CONFIRMED_SHA;
+        name-only hits are marked NAME_ONLY.
+      - Also accepts explicit full paths via -TargetFile (when you already know where to look).
+      - For every resolved file: SHA256/SHA1/MD5, owner, NTFS timestamps, alternate data streams,
+        Zone.Identifier, Authenticode signature, version info, and a .collected sample copy (size-capped).
+      - Host-wide (generic): autostart registry values (Run/RunOnce/Winlogon/Policies), common
+        staging & per-user Startup folder listings with hashes, Prefetch (keywords + IOC names),
+        optional Amcache (VSS), USN journal lines, scheduled-task XML, live process/network/DNS
+        state, ShimCache export, and keyword-filtered event logs.
+      - Optional -IncludeRdpChecks adds RDP/TermService hijack indicators (RDP Wrapper, shim DB
+        folder, TermService ServiceDll, 3389 listeners, Remote Desktop Users membership).
+
+    No engagement-specific indicators are hard-coded. Supply your case IOCs via -FileName / -Sha256
+    / -IocListPath / -TargetFile / -Keyword. Read-only apart from temp files in %TEMP% (and a
+    short-lived VSS snapshot with -IncludeAmcache). For evidence-grade acquisition use forensic
+    tooling; this is triage.
+
+.PARAMETER FileName
+    One or more file names or wildcards to hunt across each host (e.g. evil.exe, agent_*.exe).
+    Supplying any turns on the robocopy name hunt.
+
+.PARAMETER Sha256
+    Optional SHA-256 value(s). Any hunted/target file whose hash matches one is flagged CONFIRMED_SHA.
+
+.PARAMETER IocListPath
+    Path to a text/CSV file of IOCs, one per line: "name,sha256" (sha optional; blank lines and
+    lines starting with # are ignored; a "Name,SHA256" header row is skipped). Implies the hunt.
+
+.PARAMETER HuntByName
+    Force the robocopy filename hunt. (The hunt also enables automatically whenever -FileName or
+    -IocListPath is supplied.)
+
+.PARAMETER HuntRoot
+    Roots to search (e.g. C:\,D:\). Default: every ready fixed drive.
+
+.PARAMETER TargetFile
+    Explicit full path(s) to collect without a search.
+
+.PARAMETER IncludeRdpChecks
+    Add RDP/TermService hijack indicators to the host-wide collection.
+
+.EXAMPLE
+    # Hunt a named implant and confirm by hash across a host list
+    .\Collect-SuspectArtefacts.ps1 -ComputerListPath .\hosts.txt -FileName suspect.exe `
+        -Sha256 73CE38D30ED7443D107A5C607528484901399D8ADE1CA7E54C8D8F6747BB03A2 -OutputRoot D:\IR\Art
+
+.EXAMPLE
+    # Drive the hunt from an IOC file (name,sha256 per line)
+    .\Collect-SuspectArtefacts.ps1 -ComputerName PC01,PC02 -Credential (Get-Credential) -IocListPath .\iocs.csv
+
+.EXAMPLE
+    # Explicit path + generic LOLBin keyword triage + RDP hijack checks
+    .\Collect-SuspectArtefacts.ps1 -TargetFile 'C:\ProgramData\x.exe' -IncludeRdpChecks
+#>
+[CmdletBinding()]
+param(
+    [string[]]$ComputerName,
+    [string]$ComputerListPath,
+    [string]$OutputRoot = (Join-Path (Get-Location).Path 'Artefacts'),
+    [System.Management.Automation.PSCredential]$Credential,
+
+    # --- IOC inputs (supply your case indicators here; nothing is hard-coded) ---
+    [string[]]$FileName = @(),
+    [string[]]$Sha256   = @(),
+    [string]$IocListPath,
+    [switch]$HuntByName,
+    [string[]]$HuntRoot = @(),
+    [string[]]$TargetFile = @(),
+
+    [string[]]$Keyword = @('powershell', 'rundll32', 'regsvr32', 'mshta', 'certutil', 'bitsadmin', 'wscript', 'cscript', 'schtasks'),
+    [string[]]$ExtraFolder = @(),
+    [int]$DaysBack = 45,
+    [int]$MaxSampleMB = 30,
+    [int]$MaxAmcacheMB = 150,
+    [int]$ThrottleLimit = 8,
+    [int]$TimeoutMinutes = 45,
+    [switch]$IncludeAmcache,
+    [switch]$IncludeRdpChecks,
+    [switch]$SkipUsn,
+    [switch]$UseSSL
+)
+
+$collector = {
+    param($Opts)
+    $ErrorActionPreference = 'SilentlyContinue'
+    $ProgressPreference = 'SilentlyContinue'
+    $out = New-Object 'System.Collections.Generic.List[object]'
+
+    # Keyword set also includes IOC file names (wildcards stripped) so events/USN/processes catch them.
+    $kwAll = @($Opts.Keywords) + @($Opts.FileNames | ForEach-Object { ($_ -replace '[\*\?]', '') } | Where-Object { $_.Length -ge 3 })
+    $kwRx = (@($kwAll) | Where-Object { $_ } | ForEach-Object { [regex]::Escape($_) } | Sort-Object -Unique) -join '|'
+    if (-not $kwRx) { $kwRx = '(?!x)x' }   # never-match guard: no keywords => keyword-filtered sections collect nothing
+    $shaSet = @{}
+    foreach ($s in @($Opts.Sha256)) { if ($s) { $shaSet[$s.ToUpper()] = $true } }
+    $since = (Get-Date).AddDays(-1 * [int]$Opts.DaysBack)
+    $sys32 = Join-Path $env:SystemRoot 'System32'
+
+    function Add-Rec { param([string]$Type, [System.Collections.IDictionary]$Props)
+        $h = [ordered]@{ RecordType = $Type }
+        foreach ($k in $Props.Keys) { $h[$k] = $Props[$k] }
+        $out.Add([pscustomobject]$h)
+    }
+    function Add-Sample { param([string]$Name, [byte[]]$Bytes, [string]$Origin)
+        $sha = [BitConverter]::ToString(([Security.Cryptography.SHA256]::Create()).ComputeHash($Bytes)).Replace('-', '')
+        Add-Rec 'Sample' ([ordered]@{ Name = $Name; Origin = $Origin; SizeBytes = $Bytes.Length; SHA256 = $sha; ContentBase64 = [Convert]::ToBase64String($Bytes) })
+    }
+    function Utc { param($d) if ($d) { return ([datetime]$d).ToUniversalTime().ToString('s') + 'Z' } else { return '' } }
+
+    # Fast filesystem search by name/wildcard using robocopy /L (list only - copies nothing).
+    function Find-ByName {
+        param([string[]]$Names, [string[]]$Roots)
+        $found = New-Object System.Collections.Generic.List[object]
+        $dummy = Join-Path $env:TEMP ('rcnul_' + [guid]::NewGuid().ToString('N'))
+        foreach ($root in @($Roots)) {
+            if (-not $root -or -not (Test-Path -LiteralPath $root)) { continue }
+            foreach ($name in @($Names)) {
+                if (-not $name) { continue }
+                # /L list-only /S recurse /FP full paths /NC /NS strip columns /NDL no dir lines
+                # /NJH /NJS no header/summary /NP no progress /XJ skip junctions (avoid loops) /R:0 /W:0 no retries
+                foreach ($ln in @(& robocopy.exe $root $dummy $name /L /S /FP /NC /NS /NDL /NJH /NJS /NP /XJ /R:0 /W:0 2>$null)) {
+                    $p = ([string]$ln).Trim()
+                    if ($p -match '^[A-Za-z]:\\') { $found.Add([pscustomobject]@{ Path = $p; Name = $name }) }
+                }
+            }
+        }
+        Remove-Item -LiteralPath $dummy -Recurse -Force -ErrorAction SilentlyContinue
+        $global:LASTEXITCODE = 0   # robocopy exit 0-7 = success; don't let it leak as a failure
+        $found
+    }
+
+    function Get-Detail {
+        param([string]$Path, [bool]$Sample = $true, [string]$Ioc = '')
+        $i = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+        if (-not $i -or $i.PSIsContainer) { Add-Rec 'File' ([ordered]@{ Path = $Path; Exists = $false; IocName = $Ioc; Match = '' }); return }
+        $r = [ordered]@{ Path = $Path; Exists = $true; SizeBytes = $i.Length; SHA256 = ''; SHA1 = ''; MD5 = ''; Owner = ''; CreatedUtc = (Utc $i.CreationTime); ModifiedUtc = (Utc $i.LastWriteTime); AccessedUtc = (Utc $i.LastAccessTime); Attributes = [string]$i.Attributes; Streams = ''; ZoneId = ''; SigStatus = ''; Signer = ''; Company = ''; Product = ''; OriginalFilename = ''; FileVersion = ''; IocName = $Ioc; Match = '' }
+        foreach ($a in 'SHA256', 'SHA1', 'MD5') { try { $r[$a] = (Get-FileHash -LiteralPath $Path -Algorithm $a -ErrorAction Stop).Hash } catch {} }
+        if ($r.SHA256 -and $shaSet.ContainsKey(([string]$r.SHA256).ToUpper())) { $r.Match = 'CONFIRMED_SHA' }
+        elseif ($Ioc) { $r.Match = 'NAME_ONLY' }
+        try { $r.Owner = (Get-Acl -LiteralPath $Path -ErrorAction Stop).Owner } catch {}
+        try { $r.Streams = ((Get-Item -LiteralPath $Path -Stream * -ErrorAction Stop | ForEach-Object { $_.Stream }) -join ';') } catch {}
+        try { $r.ZoneId = ((Get-Content -LiteralPath $Path -Stream Zone.Identifier -ErrorAction Stop) -join ';') } catch {}
+        try { $s = Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop; $r.SigStatus = [string]$s.Status; if ($s.SignerCertificate) { $r.Signer = $s.SignerCertificate.Subject } } catch {}
+        $v = $i.VersionInfo
+        if ($v) { $r.Company = [string]$v.CompanyName; $r.Product = [string]$v.ProductName; $r.OriginalFilename = [string]$v.OriginalFilename; $r.FileVersion = [string]$v.FileVersion }
+        Add-Rec 'File' $r
+        if ($Sample -and $i.Length -le ([int64]$Opts.MaxSampleBytes)) {
+            try { Add-Sample ([IO.Path]::GetFileName($Path)) ([IO.File]::ReadAllBytes($Path)) $Path } catch {}
+        }
+    }
+    function Get-Ev {
+        param([string]$Log, [int[]]$Ids, [string]$Rx = '', [bool]$All = $false, [int]$Max = 20000, [int]$Keep = 400)
+        $evs = $null
+        try { $evs = @(Get-WinEvent -FilterHashtable @{ LogName = $Log; Id = $Ids; StartTime = $since } -MaxEvents $Max -ErrorAction Stop) } catch { return }
+        $n = 0
+        foreach ($e in $evs) {
+            $m = ([string]$e.Message -replace '\s+', ' ')
+            if (-not $All) { $rx = $kwRx; if ($Rx) { $rx = $Rx }; if ($m -notmatch $rx) { continue } }
+            if ($m.Length -gt 1500) { $m = $m.Substring(0, 1500) }
+            Add-Rec 'Event' ([ordered]@{ TimeUtc = (Utc $e.TimeCreated); Log = $Log; Id = $e.Id; Message = $m })
+            $n++; if ($n -ge $Keep) { break }
+        }
+    }
+
+    # ---- 1. Targets: explicit paths + robocopy name/SHA hunt
+    $resolved = New-Object System.Collections.Generic.List[object]
+    foreach ($p in @($Opts.TargetPaths)) { if ($p) { $resolved.Add([pscustomobject]@{ Path = $p; Ioc = '' }) } }
+    if ($Opts.HuntByName -and @($Opts.FileNames).Count -gt 0) {
+        $roots = @($Opts.HuntRoots | Where-Object { $_ })
+        if ($roots.Count -eq 0) { $roots = @([IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -eq 'Fixed' -and $_.IsReady } | ForEach-Object { $_.RootDirectory.FullName }) }
+        foreach ($h in (Find-ByName $Opts.FileNames $roots)) { $resolved.Add([pscustomobject]@{ Path = $h.Path; Ioc = $h.Name }) }
+    }
+    $seenPath = @{}
+    foreach ($tp in $resolved) {
+        $key = ([string]$tp.Path).ToLower()
+        if ($seenPath.ContainsKey($key)) { continue }
+        $seenPath[$key] = $true
+        Get-Detail -Path $tp.Path -Ioc $tp.Ioc
+    }
+
+    # ---- 2. Folder listings with hashes (generic staging & startup locations)
+    $folders = @('C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Startup', (Join-Path $env:SystemRoot 'Temp'))
+    foreach ($u in @(Get-ChildItem 'C:\Users' -Directory -Force -ErrorAction SilentlyContinue)) {
+        $folders += (Join-Path $u.FullName 'AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup')
+    }
+    if ($Opts.IncludeRdp) { $folders += @('C:\Program Files\RDP Wrapper', 'C:\WINDOWS\AppPatch\CustomSDB') }
+    $folders = @(@($folders) + @($Opts.ExtraFolders) | Where-Object { $_ } | Sort-Object -Unique)
+    foreach ($d in $folders) {
+        $cnt = 0
+        foreach ($x in @(Get-ChildItem -LiteralPath $d -Recurse -Force -File -ErrorAction SilentlyContinue)) {
+            if ($cnt++ -ge 1500) { break }
+            $sha = ''; try { $sha = (Get-FileHash -LiteralPath $x.FullName -Algorithm SHA256 -ErrorAction Stop).Hash } catch {}
+            $own = ''; try { $own = (Get-Acl -LiteralPath $x.FullName -ErrorAction Stop).Owner } catch {}
+            Add-Rec 'Listing' ([ordered]@{ Folder = $d; Path = $x.FullName; SizeBytes = $x.Length; SHA256 = $sha; Owner = $own; CreatedUtc = (Utc $x.CreationTime); ModifiedUtc = (Utc $x.LastWriteTime) })
+        }
+    }
+    foreach ($x in @(Get-ChildItem -LiteralPath 'C:\ProgramData' -Force -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -match '^\.(exe|dll|bat|cmd|ps1|vbs|js|hta|sct|scr)$' })) {
+        $sha = ''; try { $sha = (Get-FileHash -LiteralPath $x.FullName -Algorithm SHA256 -ErrorAction Stop).Hash } catch {}
+        Add-Rec 'Listing' ([ordered]@{ Folder = 'C:\ProgramData (top level, executable types)'; Path = $x.FullName; SizeBytes = $x.Length; SHA256 = $sha; Owner = ''; CreatedUtc = (Utc $x.CreationTime); ModifiedUtc = (Utc $x.LastWriteTime) })
+    }
+
+    # ---- 3. Registry: generic machine autostarts (always) + optional RDP/TermService hijack checks
+    $regAuto = @(
+        @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run', '*'),
+        @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce', '*'),
+        @('HKLM:\SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Run', '*'),
+        @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer\Run', '*'),
+        @('HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon', 'Userinit'),
+        @('HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon', 'Shell')
+    )
+    foreach ($e in $regAuto) {
+        $k = Get-Item -LiteralPath $e[0] -ErrorAction SilentlyContinue
+        if (-not $k) { Add-Rec 'Reg' ([ordered]@{ Key = $e[0]; Name = $e[1]; Value = ''; Present = $false }); continue }
+        if ($e[1] -eq '*') {
+            foreach ($vn in $k.GetValueNames()) { if ($vn) { Add-Rec 'Reg' ([ordered]@{ Key = $e[0]; Name = $vn; Value = [string]$k.GetValue($vn); Present = $true }) } }
+        }
+        else { Add-Rec 'Reg' ([ordered]@{ Key = $e[0]; Name = $e[1]; Value = [string]$k.GetValue($e[1]); Present = $true }) }
+    }
+    if ($Opts.IncludeRdp) {
+        $regRdp = @(
+            @('HKLM:\SYSTEM\CurrentControlSet\Services\TermService\Parameters', 'ServiceDll'),
+            @('HKLM:\SYSTEM\CurrentControlSet\Services\TermService', 'ImagePath'),
+            @('HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server', 'fDenyTSConnections'),
+            @('HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp', 'UserAuthentication'),
+            @('HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp', 'PortNumber'),
+            @('HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services', 'fSingleSessionPerUser'),
+            @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\RDP Wrapper', 'DisplayName')
+        )
+        foreach ($e in $regRdp) {
+            $k = Get-Item -LiteralPath $e[0] -ErrorAction SilentlyContinue
+            $val = $null; if ($k) { $val = $k.GetValue($e[1]) }
+            Add-Rec 'Reg' ([ordered]@{ Key = $e[0]; Name = $e[1]; Value = [string]$val; Present = [bool]$k })
+        }
+        try { $g = Get-LocalGroup -SID 'S-1-5-32-555' -ErrorAction Stop; Add-Rec 'Reg' ([ordered]@{ Key = 'LocalGroup'; Name = $g.Name; Value = ((Get-LocalGroupMember -Group $g.Name -ErrorAction Stop | ForEach-Object { $_.Name }) -join '; '); Present = $true }) } catch {}
+        foreach ($fw in @(Get-NetFirewallRule -DisplayGroup 'Remote Desktop' -ErrorAction SilentlyContinue)) { Add-Rec 'Reg' ([ordered]@{ Key = 'FirewallRule'; Name = $fw.DisplayName; Value = "enabled=$($fw.Enabled) profile=$($fw.Profile) dir=$($fw.Direction)"; Present = $true }) }
+    }
+    # ShimCache (AppCompatCache) export - generic execution-evidence artefact
+    $tmp = Join-Path $env:TEMP ('shim_' + [guid]::NewGuid().ToString('N') + '.reg')
+    & reg.exe export 'HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\AppCompatCache' $tmp /y 2>&1 | Out-Null
+    if (Test-Path -LiteralPath $tmp) { try { Add-Sample 'AppCompatCache_ShimCache.reg' ([IO.File]::ReadAllBytes($tmp)) 'HKLM AppCompatCache' } catch {}; Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+
+    # ---- 4. Prefetch (keywords + IOC names) and optional Amcache
+    foreach ($k in (@($Opts.Keywords) + @($Opts.FileNames) | Where-Object { $_ } | Sort-Object -Unique)) {
+        $stem = ($k -replace '\s', '*')
+        foreach ($pf in @(Get-ChildItem -LiteralPath (Join-Path $env:SystemRoot 'Prefetch') -Filter "*$stem*.pf" -ErrorAction SilentlyContinue)) {
+            Add-Rec 'Prefetch' ([ordered]@{ Name = $pf.Name; SizeBytes = $pf.Length; CreatedUtc = (Utc $pf.CreationTime); ModifiedUtc = (Utc $pf.LastWriteTime) })
+            try { Add-Sample $pf.Name ([IO.File]::ReadAllBytes($pf.FullName)) 'Prefetch' } catch {}
+        }
+    }
+    if ($Opts.IncludeAmcache) {
+        $am = Join-Path $env:TEMP ('amc_' + [guid]::NewGuid().ToString('N') + '.hve')
+        & esentutl.exe /y "$env:SystemRoot\appcompat\Programs\Amcache.hve" /vss /d $am 2>&1 | Out-Null
+        $ai = Get-Item -LiteralPath $am -ErrorAction SilentlyContinue
+        if ($ai -and $ai.Length -le ([int64]$Opts.MaxAmcacheBytes)) { try { Add-Sample 'Amcache.hve' ([IO.File]::ReadAllBytes($am)) 'Amcache via VSS' } catch {} }
+        elseif ($ai) { Add-Rec 'Reg' ([ordered]@{ Key = 'Amcache'; Name = 'skipped'; Value = "too large: $($ai.Length)"; Present = $true }) }
+        Remove-Item -LiteralPath $am -Force -ErrorAction SilentlyContinue
+    }
+
+    # ---- 5. USN journal lines for the keywords / IOC names
+    if (-not $Opts.SkipUsn) {
+        $n = 0
+        & fsutil.exe usn readjournal C: csv 2>$null | Select-String -Pattern $kwRx | ForEach-Object {
+            if ($n++ -lt 3000) { Add-Rec 'Usn' ([ordered]@{ Line = $_.Line }) }
+        }
+    }
+
+    # ---- 6. Scheduled-task XML that mentions a keyword / IOC name or certutil urlcache
+    $tdir = Join-Path $sys32 'Tasks'
+    foreach ($hit in @(Get-ChildItem -LiteralPath $tdir -Recurse -File -Force -ErrorAction SilentlyContinue | Select-String -Pattern ($kwRx + '|certutil.*urlcache') -List -ErrorAction SilentlyContinue)) {
+        $author = ''; $date = ''; $user = ''; $cmds = ''
+        try {
+            [xml]$x = Get-Content -LiteralPath $hit.Path -Raw
+            $author = [string]$x.Task.RegistrationInfo.Author; $date = [string]$x.Task.RegistrationInfo.Date
+            $user = [string]($x.Task.Principals.Principal.UserId + $x.Task.Principals.Principal.GroupId)
+            $cmds = (@($x.Task.Actions.Exec) | ForEach-Object { "$($_.Command) $($_.Arguments) [start in: $($_.WorkingDirectory)]" }) -join ' || '
+        } catch {}
+        $fi = Get-Item -LiteralPath $hit.Path -Force
+        Add-Rec 'TaskHit' ([ordered]@{ Path = $hit.Path; Author = $author; RegistrationDate = $date; RunAs = $user; Actions = $cmds; FileCreatedUtc = (Utc $fi.CreationTime); FileModifiedUtc = (Utc $fi.LastWriteTime) })
+        try { Add-Sample ((Split-Path $hit.Path -Leaf) + '.task.xml') ([IO.File]::ReadAllBytes($hit.Path)) $hit.Path } catch {}
+    }
+
+    # ---- 7. Live state: processes, network, DNS cache, sessions
+    $baseRx = (@($kwAll) | Where-Object { $_ } | ForEach-Object { [regex]::Escape(($_ -replace '\.exe$', '')) } | Sort-Object -Unique) -join '|'
+    if (-not $baseRx) { $baseRx = '(?!x)x' }
+    $pids = @()
+    foreach ($p in @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)) {
+        if (($p.Name -match $baseRx) -or ($p.CommandLine -and $p.CommandLine -match $kwRx) -or ($p.ExecutablePath -and $p.ExecutablePath -match $baseRx)) {
+            $own = ''; try { $o = Invoke-CimMethod -InputObject $p -MethodName GetOwner -ErrorAction Stop; $own = "$($o.Domain)\$($o.User)" } catch {}
+            $par = Get-CimInstance Win32_Process -Filter "ProcessId=$($p.ParentProcessId)" -ErrorAction SilentlyContinue
+            $pids += $p.ProcessId
+            Add-Rec 'Process' ([ordered]@{ ProcessId = $p.ProcessId; Name = $p.Name; Path = $p.ExecutablePath; CommandLine = $p.CommandLine; ParentId = $p.ParentProcessId; ParentName = $par.Name; ParentCommandLine = $par.CommandLine; Owner = $own; StartedUtc = (Utc $p.CreationDate) })
+        }
+    }
+    foreach ($c in @(Get-NetTCPConnection -ErrorAction SilentlyContinue | Where-Object { ($pids -contains $_.OwningProcess) -or ($Opts.IncludeRdp -and $_.LocalPort -eq 3389) })) {
+        Add-Rec 'Net' ([ordered]@{ Kind = 'TCP'; Local = "$($c.LocalAddress):$($c.LocalPort)"; Remote = "$($c.RemoteAddress):$($c.RemotePort)"; State = [string]$c.State; ProcessId = $c.OwningProcess })
+    }
+    foreach ($d in @(Get-DnsClientCache -ErrorAction SilentlyContinue | Where-Object { $_.Entry -match $kwRx })) { Add-Rec 'Net' ([ordered]@{ Kind = 'DnsCache'; Local = ''; Remote = "$($d.Entry) $($d.Data)"; State = ''; ProcessId = '' }) }
+    foreach ($l in @(& quser.exe 2>$null)) { Add-Rec 'Net' ([ordered]@{ Kind = 'Session'; Local = ''; Remote = ([string]$l).Trim(); State = ''; ProcessId = '' }) }
+
+    # ---- 8. Event logs (keyword filtered unless noted)
+    Get-Ev 'Microsoft-Windows-Sysmon/Operational' @(1, 3, 7, 11, 12, 13, 14, 15, 22, 23, 26) '' $false 100000 1500
+    Get-Ev 'Security' @(4688, 4697, 4698, 4699, 4700, 4701, 4702) '' $false 50000 500
+    Get-Ev 'Security' @(4624) 'Logon Type:\s+(10|3)\s' $false 50000 500
+    Get-Ev 'Security' @(4720, 4722, 4724, 4728, 4732, 4756) '' $true 5000 300
+    Get-Ev 'System' @(7045, 7040, 7036) ('TermService|Remote Desktop|' + $kwRx) $false 20000 300
+    Get-Ev 'Microsoft-Windows-TaskScheduler/Operational' @(106, 140, 141, 200, 201) $kwRx $false 20000 300
+    Get-Ev 'Microsoft-Windows-TerminalServices-RemoteConnectionManager/Operational' @(1149) '' $true 5000 300
+    Get-Ev 'Microsoft-Windows-TerminalServices-LocalSessionManager/Operational' @(21, 22, 23, 24, 25) '' $true 5000 300
+    Get-Ev 'Microsoft-Windows-PowerShell/Operational' @(4104) '' $false 20000 200
+    Get-Ev 'Microsoft-Windows-Windows Defender/Operational' @(1116, 1117, 5007) ('Exclusions|' + $kwRx) $false 5000 200
+
+    Add-Rec 'Info' ([ordered]@{ ComputerName = $env:COMPUTERNAME; CollectedUtc = (Utc (Get-Date)); DaysBack = $Opts.DaysBack; HuntByName = [bool]$Opts.HuntByName; Elevated = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator); ScanUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name })
+    $out
+}
+
+#region Central
+$ErrorActionPreference = 'Continue'
+
+# Merge IOC inputs (-FileName / -Sha256 / -IocListPath) into a de-duplicated hunt set.
+$fileNames = New-Object 'System.Collections.Generic.List[string]'
+foreach ($n in @($FileName)) { if ($n) { $fileNames.Add($n) } }
+$shaList = New-Object 'System.Collections.Generic.List[string]'
+foreach ($s in @($Sha256)) { if ($s) { $shaList.Add($s.ToUpper()) } }
+if ($IocListPath) {
+    if (-not (Test-Path -LiteralPath $IocListPath)) { throw "IocListPath not found: $IocListPath" }
+    foreach ($line in (Get-Content -LiteralPath $IocListPath)) {
+        $t = ($line -replace '#.*$', '').Trim()
+        if (-not $t) { continue }
+        $parts = $t -split '[,\t;]+'
+        $nm = $parts[0].Trim()
+        if ($nm -match '^(name|file|filename)$') { continue }   # header row
+        if ($nm) { $fileNames.Add($nm) }
+        if ($parts.Count -ge 2) { $h = $parts[1].Trim(); if ($h -match '^[0-9A-Fa-f]{64}$') { $shaList.Add($h.ToUpper()) } }
+    }
+}
+$fileNames = @($fileNames | Sort-Object -Unique)
+$shaList = @($shaList | Sort-Object -Unique)
+$doHunt = [bool]$HuntByName -or ($fileNames.Count -gt 0)
+if ($shaList.Count -gt 0 -and $fileNames.Count -eq 0 -and @($TargetFile).Count -eq 0) {
+    Write-Warning "-Sha256 given with no -FileName/-TargetFile: nothing to hash against. Add a name to hunt."
+}
+
+$targets = New-Object 'System.Collections.Generic.List[string]'
+if ($ComputerName) { foreach ($c in $ComputerName) { $targets.Add($c) } }
+if ($ComputerListPath) { foreach ($l in (Get-Content -LiteralPath $ComputerListPath)) { $t = ($l -replace '#.*$', '').Trim(); if ($t) { $targets.Add($t) } } }
+if ($targets.Count -eq 0) { $targets.Add($env:COMPUTERNAME) }
+$targets = @($targets | Sort-Object -Unique)
+$runRoot = Join-Path $OutputRoot (Get-Date -Format 'yyyyMMdd_HHmmss')
+New-Item -ItemType Directory -Path $runRoot -Force | Out-Null
+$opts = @{ TargetPaths = $TargetFile; FileNames = $fileNames; Sha256 = $shaList; HuntByName = $doHunt; HuntRoots = $HuntRoot; IncludeRdp = [bool]$IncludeRdpChecks; Keywords = $Keyword; ExtraFolders = $ExtraFolder; DaysBack = $DaysBack; MaxSampleBytes = [int64]($MaxSampleMB * 1MB); MaxAmcacheBytes = [int64]($MaxAmcacheMB * 1MB); IncludeAmcache = [bool]$IncludeAmcache; SkipUsn = [bool]$SkipUsn }
+$localAliases = @('.', 'localhost', '127.0.0.1', $env:COMPUTERNAME.ToLower())
+$allFiles = New-Object System.Collections.ArrayList
+$status = New-Object System.Collections.ArrayList
+function Get-SafeName { param([string]$n) return ($n -replace '[\\/:*?"<>|]', '_') }
+
+function Save-Host {
+    param([string]$Computer, [object[]]$Records)
+    $dir = Join-Path $runRoot (Get-SafeName $Computer)
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $by = @{}
+    foreach ($g in ($Records | Where-Object { $_ -and $_.PSObject.Properties['RecordType'] } | Group-Object RecordType)) { $by[$g.Name] = @($g.Group) }
+    $drop = 'RecordType', 'PSComputerName', 'RunspaceId', 'PSShowComputerName'
+    foreach ($t in 'File', 'Listing', 'Reg', 'Event', 'Process', 'Net', 'Prefetch', 'Usn', 'TaskHit', 'Info') {
+        if ($by[$t]) {
+            $rows = $by[$t]
+            if ($t -eq 'Event') { $rows = @($rows | Sort-Object TimeUtc) }
+            $rows | Select-Object * -ExcludeProperty $drop | Export-Csv -LiteralPath (Join-Path $dir "$t.csv") -NoTypeInformation -Encoding UTF8
+        }
+    }
+    $saved = 0
+    if ($by['Sample']) {
+        $sd = Join-Path $dir 'samples'; New-Item -ItemType Directory -Path $sd -Force | Out-Null
+        $idx = @()
+        foreach ($s in $by['Sample']) {
+            $name = '{0}_{1}.collected' -f $s.SHA256.Substring(0, 8), (Get-SafeName $s.Name)
+            try { [IO.File]::WriteAllBytes((Join-Path $sd $name), [Convert]::FromBase64String($s.ContentBase64)); $saved++ } catch { $name = 'WRITE_ERROR' }
+            $idx += [pscustomobject]@{ SavedAs = $name; Name = $s.Name; Origin = $s.Origin; SizeBytes = $s.SizeBytes; SHA256 = $s.SHA256 }
+        }
+        $idx | Export-Csv -LiteralPath (Join-Path $sd 'SampleIndex.csv') -NoTypeInformation -Encoding UTF8
+    }
+    foreach ($f in $by['File']) { [void]$allFiles.Add([pscustomobject]@{ Computer = $Computer; Path = $f.Path; Exists = $f.Exists; Match = $f.Match; IocName = $f.IocName; SHA256 = $f.SHA256; SizeBytes = $f.SizeBytes; Owner = $f.Owner; CreatedUtc = $f.CreatedUtc; Signer = $f.Signer }) }
+    $confirmed = @($by['File'] | Where-Object { $_.Match -eq 'CONFIRMED_SHA' })
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.AppendLine("Suspect artefact collection: $Computer")
+    foreach ($f in $by['File']) {
+        if ($f.Exists) {
+            $tag = if ($f.Match -eq 'CONFIRMED_SHA') { 'CONFIRMED' } elseif ($f.Match) { $f.Match } else { 'PRESENT' }
+            [void]$sb.AppendLine("$tag  $($f.Path)  sha256=$($f.SHA256)  size=$($f.SizeBytes)  owner=$($f.Owner)  created=$($f.CreatedUtc)  sig=$($f.SigStatus)")
+        }
+        else { [void]$sb.AppendLine("absent   $($f.Path)") }
+    }
+    [void]$sb.AppendLine('')
+    [void]$sb.AppendLine("Files resolved: $(@($by['File']).Count)  SHA-confirmed: $($confirmed.Count)  Events kept: $(@($by['Event']).Count)  Prefetch files: $(@($by['Prefetch']).Count)  USN lines: $(@($by['Usn']).Count)  Task hits: $(@($by['TaskHit']).Count)  Running matching processes: $(@($by['Process']).Count)  Samples saved: $saved")
+    foreach ($t in $by['TaskHit']) { [void]$sb.AppendLine("TASK  $($t.Path)  author=$($t.Author)  registered=$($t.RegistrationDate)  runas=$($t.RunAs)  actions=$($t.Actions)") }
+    $sb.ToString() | Set-Content -LiteralPath (Join-Path $dir 'Summary.txt') -Encoding UTF8
+    [void]$status.Add([pscustomobject]@{ Computer = $Computer; Status = 'Success'; Confirmed = $confirmed.Count; Samples = $saved; Events = @($by['Event']).Count; TaskHits = @($by['TaskHit']).Count; Error = '' })
+    $tagColor = if ($confirmed.Count -gt 0) { 'Red' } else { 'Green' }
+    Write-Host "[$Computer] done: $($confirmed.Count) SHA-confirmed, $saved samples, $(@($by['Event']).Count) events" -ForegroundColor $tagColor
+}
+function Save-Failure { param([string]$Computer, [string]$St, [string]$Why)
+    [void]$status.Add([pscustomobject]@{ Computer = $Computer; Status = $St; Confirmed = ''; Samples = ''; Events = ''; TaskHits = ''; Error = $Why })
+    Write-Host "[$Computer] $St : $Why" -ForegroundColor Red
+}
+
+$localT = @($targets | Where-Object { $localAliases -contains $_.ToLower() })
+$remoteT = @($targets | Where-Object { $localAliases -notcontains $_.ToLower() })
+foreach ($lt in $localT) { try { Save-Host $env:COMPUTERNAME @(& $collector $opts) } catch { Save-Failure $lt 'Failed' $_.Exception.Message } }
+if ($remoteT.Count -gt 0) {
+    $icm = @{ ComputerName = $remoteT; ScriptBlock = $collector; ArgumentList = @($opts); ThrottleLimit = $ThrottleLimit; AsJob = $true; SessionOption = (New-PSSessionOption -OpenTimeout 30000 -CancelTimeout 10000) }
+    if ($Credential) { $icm.Credential = $Credential }
+    if ($UseSSL) { $icm.UseSSL = $true }
+    $start = Get-Date; $job = Invoke-Command @icm; $done = @{}
+    while ($true) {
+        $pending = @($job.ChildJobs | Where-Object { -not $done.ContainsKey($_.Id) })
+        if ($pending.Count -eq 0) { break }
+        foreach ($c in $pending) {
+            if (@('Completed', 'Failed', 'Stopped', 'Disconnected') -contains [string]$c.State) {
+                $done[$c.Id] = $true; $jobErr = $null
+                $recs = @(Receive-Job -Job $c -ErrorVariable jobErr -ErrorAction SilentlyContinue)
+                if (@($recs | Where-Object { $_ -and $_.PSObject.Properties['RecordType'] -and $_.RecordType -eq 'Info' }).Count -gt 0) { Save-Host ([string]$c.Location) $recs }
+                else { $why = ''; if ($c.JobStateInfo.Reason) { $why = $c.JobStateInfo.Reason.Message } elseif ($jobErr) { $why = ($jobErr | ForEach-Object { $_.ToString() }) -join ' | ' }; Save-Failure ([string]$c.Location) ([string]$c.State) $why }
+            }
+        }
+        if (((Get-Date) - $start).TotalMinutes -gt $TimeoutMinutes) { Stop-Job -Job $job; foreach ($c in @($job.ChildJobs | Where-Object { -not $done.ContainsKey($_.Id) })) { Save-Failure ([string]$c.Location) 'Timeout' "Exceeded $TimeoutMinutes minutes" }; break }
+        Start-Sleep -Seconds 2
+    }
+    Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
+}
+
+# Cross-host comparison: same path, which hashes, on which hosts
+if ($allFiles.Count -gt 0) {
+    $allFiles | Export-Csv -LiteralPath (Join-Path $runRoot 'AllFiles.csv') -NoTypeInformation -Encoding UTF8
+    $allFiles | Where-Object { $_.Exists } | Group-Object Path, SHA256 | ForEach-Object {
+        $f = $_.Group[0]
+        [pscustomobject]@{ Path = $f.Path; SHA256 = $f.SHA256; Match = $f.Match; HostCount = $_.Count; Hosts = (($_.Group | ForEach-Object { $_.Computer }) -join ' '); EarliestCreatedUtc = (($_.Group | Sort-Object CreatedUtc | Select-Object -First 1).CreatedUtc) }
+    } | Sort-Object Path, HostCount | Export-Csv -LiteralPath (Join-Path $runRoot 'HashComparison.csv') -NoTypeInformation -Encoding UTF8
+}
+$status | Sort-Object Computer | Export-Csv -LiteralPath (Join-Path $runRoot 'BatchStatus.csv') -NoTypeInformation -Encoding UTF8
+$status | Sort-Object Computer | Format-Table -AutoSize
+Write-Host "Results: $runRoot"
+#endregion

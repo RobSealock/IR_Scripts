@@ -1,0 +1,83 @@
+param(
+    [Parameter(Mandatory)][string]$Path,
+    [string]$OutCsv = ".\pdf_scan.csv",
+    [string]$InternalRegex = '^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)'
+)
+
+$latin = [Text.Encoding]::GetEncoding(28591)
+
+$keys = 'OpenAction','AA','Launch','GoToR','GoToE','URI','SubmitForm','ImportData',
+        'JavaScript','JS','EmbeddedFile','XFA','RichMedia','Encrypt','AcroForm'
+$highRisk = 'Launch','GoToR','GoToE','SubmitForm','ImportData','JavaScript','JS','EmbeddedFile','XFA','RichMedia'
+
+$patterns = @(
+    '\\\\[^\\\s\x00()<>]{2,}\\[^\s\x00()<>]*',   # UNC
+    '(?i)https?://[^\s\x00()<>"]+',               # URL
+    '(?i)file://[^\s\x00()<>"]+',
+    '(?i)<5c5c[0-9a-f]+>',                        # UNC written as a hex string
+    '@SSL', 'DavWWWRoot'
+)
+
+function Expand-Streams([byte[]]$b, [string]$s) {
+    $sb = New-Object Text.StringBuilder
+    foreach ($m in [regex]::Matches($s, '(?<!end)stream\r?\n')) {
+        $start = $m.Index + $m.Length
+        $end = $s.IndexOf('endstream', $start)
+        $len = $end - $start
+        if ($end -lt 0 -or $len -lt 3 -or $len -gt 20MB) { continue }
+        try {
+            $ms  = New-Object IO.MemoryStream($b, ($start + 2), ($len - 2))   # skip zlib header
+            $ds  = New-Object IO.Compression.DeflateStream($ms, [IO.Compression.CompressionMode]::Decompress)
+            $buf = New-Object IO.MemoryStream
+            $ds.CopyTo($buf)
+            [void]$sb.AppendLine($latin.GetString($buf.ToArray()))
+        } catch { }
+    }
+    $sb.ToString()
+}
+
+$results = Get-ChildItem -Path $Path -Filter *.pdf -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object {
+    $f = $_
+    $b = [IO.File]::ReadAllBytes($f.FullName)
+    $s = $latin.GetString($b)
+
+    $t = $s + "`n" + (Expand-Streams $b $s)
+    # undo #xx name obfuscation, then collapse escaped backslashes
+    $t = [regex]::Replace($t, '#([0-9A-Fa-f]{2})',
+         [Text.RegularExpressions.MatchEvaluator]{ param($m) [string][char][Convert]::ToInt32($m.Groups[1].Value,16) })
+    $t = $t.Replace('\\', '\')
+
+    $counts = [ordered]@{}
+    foreach ($k in $keys) { $counts[$k] = ([regex]::Matches($t, "/$k(?![A-Za-z])")).Count }
+
+    $hits = foreach ($p in $patterns) {
+        [regex]::Matches($t, $p) | ForEach-Object { $_.Value.Trim() }
+    }
+    $hits = $hits | Where-Object { $_ } | Sort-Object -Unique
+
+    $flags = New-Object System.Collections.Generic.List[string]
+    if ($s.Substring(0, [Math]::Min(1024, $s.Length)) -notmatch '%PDF-') { $flags.Add('BAD_HEADER') }
+    foreach ($k in $highRisk) { if ($counts[$k] -gt 0) { $flags.Add($k.ToUpper()) } }
+    if ($counts['OpenAction'] -gt 0 -or $counts['AA'] -gt 0) { $flags.Add('AUTO_ACTION') }
+    if ($counts['Encrypt'] -gt 0) { $flags.Add('ENCRYPTED_SCAN_INCOMPLETE') }
+    foreach ($h in $hits) {
+        if ($h -match '^\\\\([^\\]+)\\' -or $h -match '(?i)^https?://([^/:]+)') {
+            $h_ = $Matches[1] -replace '@.*$', ''
+            if ($h_ -notmatch $InternalRegex -and $h_ -notmatch '^(localhost|127\.)') { $flags.Add('EXTERNAL_REF'); break }
+        }
+        if ($h -match '(?i)^<5c5c') { $flags.Add('HEX_UNC'); break }
+    }
+
+    $row = [ordered]@{
+        File = $f.FullName; SHA256 = (Get-FileHash $f.FullName -Algorithm SHA256).Hash
+        SizeBytes = $f.Length; FS_Modified = $f.LastWriteTimeUtc.ToString('u')
+    }
+    foreach ($k in $keys) { $row[$k] = $counts[$k] }
+    $row['RawHits'] = ($hits -join ' | ')
+    $row['Flags']   = ($flags | Sort-Object -Unique) -join ','
+    [pscustomobject]$row
+}
+
+$results | Export-Csv -Path $OutCsv -NoTypeInformation -Encoding UTF8
+Write-Host ("Scanned {0} PDFs, {1} flagged. CSV: {2}" -f $results.Count, @($results | Where-Object Flags).Count, $OutCsv)
+$results | Where-Object Flags | Select-Object File, Flags, RawHits | Format-Table -Wrap -AutoSize

@@ -1,0 +1,230 @@
+param(
+    [Parameter(Mandatory)][string]$Path,
+    [string]$OutCsv = ".\office_scan.csv",
+    [string]$FindingsCsv = ".\office_findings.csv",
+    [string]$InternalRegex = '^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)',
+    [string]$BenignHosts = '^(schemas\.openxmlformats\.org|schemas\.microsoft\.com|www\.w3\.org|purl\.org|ns\.adobe\.com|www\.microsoft\.com)$'
+)
+
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$latin = [Text.Encoding]::GetEncoding(28591)
+$exts = '.docx','.docm','.dotx','.dotm','.xlsx','.xlsm','.xltx','.xltm','.xlsb',
+        '.pptx','.pptm','.potx','.potm','.ppsx','.ppsm','.doc','.xls','.ppt'
+
+$netPatterns = @('\\\\[A-Za-z0-9._-]{2,}\\[^\s"<>]*', '(?i)https?://[^\s"<>()]+', '(?i)file:[^\s"<>]+')
+$riskyRelTypes = 'attachedTemplate|oleObject|image|frame|subDocument|mailMergeSource|externalLink|externalLinkPath|slide|audio|video|media'
+
+function Get-RefHost([string]$t) {
+    $t = [Net.WebUtility]::HtmlDecode($t).Trim()
+    if ($t -match '^\\\\([^\\/]+)[\\/]')       { return ($Matches[1] -replace '@.*$', '') }
+    if ($t -match '^//([^/\\]+)/')             { return ($Matches[1] -replace '@.*$', '') }
+    if ($t -match '(?i)^file:[/\\]*([^/\\]+)') {
+        $h = $Matches[1]
+        if ($h -match '^[A-Za-z]:?$|^localhost$') { return '' }
+        return ($h -replace '@.*$', '')
+    }
+    if ($t -match '(?i)^(https?|ftp)://([^/:@\\]+)') { return $Matches[2] }
+    ''
+}
+
+function Add-Finding($file, $part, $kind, $detail) {
+    $key = "$part|$kind|$detail"
+    if ($seen.Add($key)) {
+        $findings.Add([pscustomobject]@{ File = $file; Part = $part; Kind = $kind; Detail = $detail })
+    }
+}
+
+function Test-Ref($file, $part, [string]$ref) {
+    $h = Get-RefHost $ref
+    if ($ref -match '^\\\\')                          { $flags.Add('UNC_REF') }
+    if ($ref -match '@SSL|DavWWWRoot|@\d{2,5}\\')     { $flags.Add('WEBDAV_REF') }
+    if ($h -and $h -notmatch $InternalRegex -and $h -notmatch '^(localhost|127\.)' -and $h -notmatch $BenignHosts) {
+        $flags.Add('EXTERNAL_REF')
+    }
+    [bool]$h
+}
+
+function Get-Entropy([byte[]]$b) {
+    if (-not $b -or $b.Length -eq 0) { return 0.0 }
+    $counts = @{}
+    foreach ($x in $b) { $counts[$x] = 1 + $counts[$x] }
+    $n = [double]$b.Length; $e = 0.0
+    foreach ($v in $counts.Values) { $p = $v / $n; $e -= $p * [Math]::Log($p, 2) }
+    $e
+}
+
+# Classify a single cell/text value as an encoded binary blob (base64 or hex).
+# Returns $null unless it decodes to >=16 bytes, so normal words/labels are ignored.
+function Test-EncodedPayload([string]$s) {
+    $s = $s.Trim()
+    if ($s.Length -lt 20 -or $s -match '\s') { return $null }
+    $kind = $null; $bytes = $null
+    if ($s -match '^[A-Fa-f0-9]{32,}$' -and ($s.Length % 2 -eq 0)) {
+        $kind = 'hex'
+        try { $bytes = [byte[]]::new($s.Length / 2); for ($i = 0; $i -lt $bytes.Length; $i++) { $bytes[$i] = [Convert]::ToByte($s.Substring($i * 2, 2), 16) } } catch { return $null }
+    }
+    elseif ($s -match '^[A-Za-z0-9+/]{20,}={0,2}$') {
+        $kind = 'base64'
+        try { $bytes = [Convert]::FromBase64String($s) } catch { return $null }
+    }
+    if (-not $kind -or -not $bytes -or $bytes.Length -lt 16) { return $null }
+    [pscustomobject]@{ Kind = $kind; Len = $bytes.Length; Entropy = [Math]::Round((Get-Entropy $bytes), 2); Preview = $s.Substring(0, [Math]::Min(32, $s.Length)) }
+}
+
+$summary  = New-Object System.Collections.Generic.List[object]
+$findings = New-Object System.Collections.Generic.List[object]
+
+Get-ChildItem -LiteralPath $Path -Recurse -File -ErrorAction SilentlyContinue |
+  Where-Object { $exts -contains $_.Extension.ToLower() } | ForEach-Object {
+    $f = $_
+    $flags = New-Object System.Collections.Generic.List[string]
+    $seen  = New-Object 'System.Collections.Generic.HashSet[string]'
+    $kind  = 'OTHER'; $parts = 0
+    $encStrings = 0; $totStrings = 0
+
+    $hdr = New-Object byte[] 8
+    $fs = [IO.File]::OpenRead($f.FullName); [void]$fs.Read($hdr, 0, 8); $fs.Dispose()
+    $isZip = ($hdr[0] -eq 0x50 -and $hdr[1] -eq 0x4B)
+    $isCfb = ($hdr[0] -eq 0xD0 -and $hdr[1] -eq 0xCF)
+
+    if ($isZip) {
+        $kind = 'OOXML'
+        $zip = $null
+        try { $zip = [IO.Compression.ZipFile]::OpenRead($f.FullName) } catch { $flags.Add('ZIP_OPEN_FAILED') }
+        if ($zip) {
+            foreach ($e in $zip.Entries) {
+                $parts++
+                $name = $e.FullName
+                if ($name -match '(?i)vbaProject\.bin$')            { $flags.Add('MACROS_VBA');  Add-Finding $f.FullName $name 'MACRO' 'vbaProject.bin' }
+                if ($name -match '(?i)^xl/macrosheets/')            { $flags.Add('XLM_MACROSHEET'); Add-Finding $f.FullName $name 'MACRO' 'Excel 4.0 macro sheet' }
+                if ($name -match '(?i)/activeX/|^activeX/')         { $flags.Add('ACTIVEX') }
+                if ($name -match '(?i)/embeddings/') {
+                    $flags.Add('EMBEDDED_OBJECT'); Add-Finding $f.FullName $name 'EMBEDDED' ("{0} bytes" -f $e.Length)
+                    if ($name -match '(?i)\.(exe|dll|js|jse|vbs|vbe|ps1|bat|cmd|hta|lnk|scr|jar)$') { $flags.Add('EMBEDDED_EXECUTABLE') }
+                }
+                if ($name -notmatch '(?i)\.(xml|rels|vml)$' -or $e.Length -gt 50MB) { continue }
+
+                $sr = New-Object IO.StreamReader($e.Open())
+                $txt = $sr.ReadToEnd(); $sr.Dispose()
+
+                if ($name -match '(?i)\.rels$') {
+                    foreach ($m in [regex]::Matches($txt, '<Relationship\b[^>]*>')) {
+                        $r = $m.Value
+                        $type = if ($r -match 'Type="([^"]*)"') { ($Matches[1] -split '/')[-1] } else { '' }
+                        $tgt  = if ($r -match 'Target="([^"]*)"') { [Net.WebUtility]::HtmlDecode($Matches[1]) } else { '' }
+                        $mode = if ($r -match 'TargetMode="([^"]*)"') { $Matches[1] } else { '' }
+                        if ($mode -ne 'External' -and -not (Get-RefHost $tgt)) { continue }
+                        Add-Finding $f.FullName $name 'REL_EXTERNAL' "$type -> $tgt"
+                        $remote = Test-Ref $f.FullName $name $tgt
+                        if ($type -eq 'hyperlink') { if ($tgt -match '^(\\\\|file:)|@SSL|DavWWWRoot') { $flags.Add('HYPERLINK_UNC') }; continue }
+                        switch -Regex ($type) {
+                            '^attachedTemplate$' { $flags.Add('TEMPLATE_EXTERNAL'); if ($remote) { $flags.Add('TEMPLATE_REMOTE') } }
+                            '^oleObject$'        { $flags.Add('OLE_LINK') }
+                            '^image$'            { if ($remote) { $flags.Add('REMOTE_IMAGE') } }
+                            '^frame$'            { $flags.Add('FRAME_EXTERNAL') }
+                            '^subDocument$'      { $flags.Add('SUBDOC_EXTERNAL') }
+                            '^mailMergeSource$'  { $flags.Add('MAILMERGE_SOURCE') }
+                            '^externalLink'      { if ($remote) { $flags.Add('EXCEL_EXTERNAL_LINK_REMOTE') } }
+                            default              { if ($remote -and $type -match $riskyRelTypes) { $flags.Add("REMOTE_$($type.ToUpper())") } }
+                        }
+                    }
+                }
+
+                # generic scan for UNC / URL strings anywhere in the XML
+                foreach ($p in $netPatterns) {
+                    foreach ($m in [regex]::Matches($txt, $p)) {
+                        $hit = [Net.WebUtility]::HtmlDecode($m.Value)
+                        $h = Get-RefHost $hit
+                        if ($h -and $h -match $BenignHosts) { continue }
+                        if (Test-Ref $f.FullName $name $hit) { Add-Finding $f.FullName $name 'NET_REF' $hit.Substring(0, [Math]::Min(300, $hit.Length)) }
+                    }
+                }
+
+                # Word fields
+                if ($name -match '(?i)^word/.*\.xml$') {
+                    $instr = @([regex]::Matches($txt, '<w:instrText[^>]*>([^<]*)</w:instrText>') | ForEach-Object { $_.Groups[1].Value }) +
+                             @([regex]::Matches($txt, 'w:instr="([^"]*)"') | ForEach-Object { [Net.WebUtility]::HtmlDecode($_.Groups[1].Value) })
+                    $joined = ($instr -join '')
+                    if ($joined -match '(?i)DDEAUTO|\bDDE\b') { $flags.Add('DDE'); Add-Finding $f.FullName $name 'FIELD_DDE' ($joined.Substring(0, [Math]::Min(300, $joined.Length))) }
+                    foreach ($i in $instr) {
+                        if ($i -match '(?i)INCLUDEPICTURE|INCLUDETEXT|\bLINK\b|IMPORT') {
+                            Add-Finding $f.FullName $name 'FIELD' $i.Trim()
+                            if ($i -match '\\\\[A-Za-z0-9._-]+\\|https?://|file:') { $flags.Add('FIELD_REMOTE') }
+                        }
+                    }
+                }
+
+                # Excel formulas and workbook settings
+                if ($name -match '(?i)^xl/worksheets/.*\.xml$') {
+                    foreach ($m in [regex]::Matches($txt, '<f[^>]*>([^<]*)</f>')) {
+                        $fx = [Net.WebUtility]::HtmlDecode($m.Groups[1].Value)
+                        if ($fx -match "[A-Za-z0-9_.]+\|['""]?[^!]*!") { $flags.Add('DDE_FORMULA'); Add-Finding $f.FullName $name 'FORMULA_DDE' $fx }
+                        elseif ($fx -match '(?i)WEBSERVICE\(|FILTERXML\(|\bEXEC\(|\bCALL\(|\bREGISTER\(|\\\\[A-Za-z0-9._-]+\\') { $flags.Add('RISKY_FORMULA'); Add-Finding $f.FullName $name 'FORMULA' $fx }
+                    }
+                }
+                if ($name -match '(?i)^xl/workbook\.xml$') {
+                    if ($txt -match 'state="veryHidden"') { $flags.Add('VERYHIDDEN_SHEET') }
+                    if ($txt -match '(?i)_xlnm\.Auto_Open|Auto_Open') { $flags.Add('AUTO_OPEN') }
+                }
+                if ($name -match '(?i)^xl/connections\.xml$') {
+                    $flags.Add('DATA_CONNECTION')
+                    foreach ($m in [regex]::Matches($txt, '<(?:dbPr|webPr|textPr)\b[^>]*>')) { Add-Finding $f.FullName $name 'CONNECTION' $m.Value.Substring(0, [Math]::Min(300, $m.Value.Length)) }
+                }
+                if ($name -eq '[Content_Types].xml' -and $txt -match 'macroEnabled' -and $f.Extension -notmatch '(?i)m$|\.xlsb$') { $flags.Add('EXT_MISMATCH_MACRO_CT') }
+
+                # --- Encoded / encrypted payload heuristic (data-carrier / dead-drop detection) ---
+                if ($name -match '(?i)^(xl/sharedStrings\.xml|xl/worksheets/.*\.xml|word/.*\.xml|ppt/slides/.*\.xml)$') {
+                    foreach ($tm in [regex]::Matches($txt, '<t[^>]*>([^<]*)</t>')) {
+                        $val = [Net.WebUtility]::HtmlDecode($tm.Groups[1].Value).Trim()
+                        if ($val.Length -eq 0) { continue }
+                        $totStrings++
+                        $enc = Test-EncodedPayload $val
+                        if ($enc) {
+                            $encStrings++
+                            if ($encStrings -le 12) { Add-Finding $f.FullName $name 'ENCODED_STRING' ("{0} {1}B entropy={2} '{3}...'" -f $enc.Kind, $enc.Len, $enc.Entropy, $enc.Preview) }
+                            $flags.Add('ENCODED_PAYLOAD')
+                            if ($enc.Entropy -ge 5.5 -and $enc.Len -ge 32) { $flags.Add('HIGH_ENTROPY_CELLS') }
+                        }
+                    }
+                }
+            }
+            $zip.Dispose()
+            if ($totStrings -ge 2 -and $encStrings -gt 0 -and ($encStrings / [double]$totStrings) -ge 0.5) {
+                $flags.Add('ENCODED_DOMINANT')
+                Add-Finding $f.FullName 'workbook' 'ENCODED_RATIO' ("{0} of {1} text cells are encoded blobs (no plaintext)" -f $encStrings, $totStrings)
+            }
+        }
+    }
+    elseif ($isCfb) {
+        $kind = 'LEGACY_OLE_RAW_ONLY'
+        $flags.Add('LEGACY_OR_ENCRYPTED_SCAN_INCOMPLETE')
+        $b = [IO.File]::ReadAllBytes($f.FullName)
+        $views = @($latin.GetString($b), [Text.Encoding]::Unicode.GetString($b), [Text.Encoding]::Unicode.GetString($b, 1, $b.Length - 1))
+        if ($views[1] -match 'EncryptedPackage') { $flags.Add('ENCRYPTED_PACKAGE') }
+        if ($views[0] -match 'VBA|_VBA_PROJECT') { $flags.Add('MACROS_VBA') }
+        foreach ($v in $views) {
+            foreach ($p in $netPatterns) {
+                foreach ($m in [regex]::Matches($v, $p)) {
+                    $hit = $m.Value; $h = Get-RefHost $hit
+                    if ($h -and $h -match $BenignHosts) { continue }
+                    if (Test-Ref $f.FullName 'raw' $hit) { Add-Finding $f.FullName 'raw' 'NET_REF' $hit.Substring(0, [Math]::Min(300, $hit.Length)) }
+                }
+            }
+        }
+    }
+    else { $flags.Add('UNRECOGNIZED_FORMAT') }
+
+    $mine = @($findings | Where-Object { $_.File -eq $f.FullName })
+    $summary.Add([pscustomobject][ordered]@{
+        File = $f.FullName; SHA256 = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash
+        SizeBytes = $f.Length; FS_Modified = $f.LastWriteTimeUtc.ToString('u')
+        Format = $kind; Parts = $parts; FindingCount = $mine.Count
+        Flags = ($flags | Sort-Object -Unique) -join ','
+        TopFindings = (($mine | Select-Object -First 5 | ForEach-Object { "$($_.Kind): $($_.Detail)" }) -join ' | ')
+    })
+}
+
+$summary  | Export-Csv -Path $OutCsv -NoTypeInformation -Encoding UTF8
+$findings | Export-Csv -Path $FindingsCsv -NoTypeInformation -Encoding UTF8
+Write-Host ("Scanned {0} Office files, {1} flagged. Summary: {2}  Detail: {3}" -f $summary.Count, @($summary | Where-Object Flags).Count, $OutCsv, $FindingsCsv)
+$summary | Where-Object Flags | Select-Object File, Flags, TopFindings | Format-Table -Wrap -AutoSize
