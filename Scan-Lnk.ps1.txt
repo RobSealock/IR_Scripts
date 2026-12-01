@@ -1,0 +1,93 @@
+param(
+    [Parameter(Mandatory)][string]$Path,
+    [string]$OutCsv = ".\lnk_scan.csv",
+    [string]$InternalRegex = '^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)'
+)
+
+$sh = New-Object -ComObject WScript.Shell
+
+$patterns = @(
+    '\\\\[^\\\s\x00]{2,}\\[^\x00\r\n]*',   # UNC
+    'https?://[^\s\x00"]+',                # URL
+    '@SSL', 'DavWWWRoot', '@\d{2,5}\\'     # WebDAV markers
+)
+$cmdWords = 'powershell|pwsh|mshta|curl|certutil|rundll32|regsvr32|wscript|cscript|bitsadmin|cmd(\.exe)?\s*/c'
+
+function Get-RawHits([byte[]]$b) {
+    $views = @(
+        [Text.Encoding]::GetEncoding(28591).GetString($b),            # ASCII/Latin1
+        [Text.Encoding]::Unicode.GetString($b),                       # UTF-16LE, even offset
+        [Text.Encoding]::Unicode.GetString($b, 1, $b.Length - 1)      # UTF-16LE, odd offset
+    )
+    $hits = foreach ($v in $views) {
+        foreach ($p in $patterns) {
+            [regex]::Matches($v, $p) | ForEach-Object { $_.Value.Trim() }
+        }
+    }
+    $hits | Where-Object { $_ } | Sort-Object -Unique
+}
+
+function Get-FT([byte[]]$b, $off) {
+    try {
+        $v = [BitConverter]::ToInt64($b, $off)
+        if ($v -gt 0) { [DateTime]::FromFileTimeUtc($v).ToString('u') }
+    } catch { }
+}
+
+$results = Get-ChildItem -Path $Path -Filter *.lnk -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object {
+    $f = $_
+    $b = [IO.File]::ReadAllBytes($f.FullName)
+    $validMagic = ($b.Length -ge 76 -and $b[0] -eq 0x4C -and $b[1] -eq 0 -and $b[2] -eq 0 -and $b[3] -eq 0)
+
+    $lnk = $null
+    try { $lnk = $sh.CreateShortcut($f.FullName) } catch { }
+
+    $raw  = Get-RawHits $b
+    $args = if ($lnk) { $lnk.Arguments } else { '' }
+    $icon = if ($lnk) { $lnk.IconLocation } else { '' }
+    $tgt  = if ($lnk) { $lnk.TargetPath } else { '' }
+    $wd   = if ($lnk) { $lnk.WorkingDirectory } else { '' }
+
+    $flags = New-Object System.Collections.Generic.List[string]
+    if (-not $validMagic)                         { $flags.Add('BAD_HEADER') }
+    if ($icon -match '^\\\\|^https?://|@SSL|DavWWWRoot') { $flags.Add('REMOTE_ICON') }
+    if ($tgt  -match '^\\\\|^https?://|@SSL|DavWWWRoot') { $flags.Add('REMOTE_TARGET') }
+    if ($wd   -match '^\\\\|^https?://')          { $flags.Add('REMOTE_WORKDIR') }
+    if ($args.Length -gt 260)                     { $flags.Add('LONG_ARGS') }
+    if ($args -match '\s{20,}')                   { $flags.Add('PADDED_ARGS') }
+    if ($args -match $cmdWords)                   { $flags.Add('LOLBIN_ARGS') }
+    foreach ($h in $raw) {
+        if ($h -match '^\\\\([^\\]+)\\' -or $h -match '^https?://([^/:]+)') {
+            $host_ = $Matches[1] -replace '@.*$',''
+            if ($host_ -notmatch $InternalRegex -and $host_ -notmatch '^(localhost|127\.)') {
+                $flags.Add('EXTERNAL_REF'); break
+            }
+        }
+    }
+
+    [pscustomobject]@{
+        File         = $f.FullName
+        SHA256       = (Get-FileHash $f.FullName -Algorithm SHA256).Hash
+        SizeBytes    = $f.Length
+        FS_Created   = $f.CreationTimeUtc.ToString('u')
+        FS_Modified  = $f.LastWriteTimeUtc.ToString('u')
+        LNK_Created  = Get-FT $b 0x1C
+        LNK_Accessed = Get-FT $b 0x24
+        LNK_Written  = Get-FT $b 0x2C
+        TargetPath   = $tgt
+        Arguments    = $args
+        ArgsLength   = $args.Length
+        WorkingDir   = $wd
+        IconLocation = $icon
+        RelativePath = if ($lnk) { $lnk.RelativePath } else { '' }
+        Description  = if ($lnk) { $lnk.Description } else { '' }
+        WindowStyle  = if ($lnk) { $lnk.WindowStyle } else { '' }
+        Hotkey       = if ($lnk) { $lnk.Hotkey } else { '' }
+        RawHits      = ($raw -join ' | ')
+        Flags        = ($flags | Sort-Object -Unique) -join ','
+    }
+}
+
+$results | Export-Csv -Path $OutCsv -NoTypeInformation -Encoding UTF8
+Write-Host ("Scanned {0} LNK files, {1} flagged. CSV: {2}" -f $results.Count, @($results | Where-Object Flags).Count, $OutCsv)
+$results | Where-Object Flags | Select-Object File, Flags, IconLocation, TargetPath | Format-Table -Wrap -AutoSize

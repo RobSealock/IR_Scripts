@@ -1,0 +1,981 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Batch persistence and living-off-the-land inventory for Windows 10 hosts.
+
+.DESCRIPTION
+    Run from a central admin workstation. Uses WinRM (Invoke-Command) to run a read-only
+    collector on each target, then writes one sub folder per system with findings,
+    inventories and copies of referenced scripts. Nothing is installed on targets.
+
+    Collected per system: scheduled tasks (exe signer, size, hashes, referenced script copies,
+    task XML), Run/RunOnce/Winlogon/IFEO/AppInit/LSA and other registry autostarts for the
+    machine and every user profile (offline hives are loaded read-only and unloaded),
+    startup folders, local GPO scripts, PowerShell profiles, WMI event subscriptions, BITS jobs,
+    services and drivers with startup properties, hidden task and service checks,
+    accessibility binary checks, Defender exclusions, hosts file, and recent tamper related events.
+
+.EXAMPLE
+    .\Invoke-LotLInventory.ps1 -ComputerListPath .\hosts.txt -OutputRoot D:\IR\LotL
+
+.EXAMPLE
+    .\Invoke-LotLInventory.ps1 -ComputerName PC01,PC02 -Credential (Get-Credential) -SkipDrivers
+#>
+[CmdletBinding()]
+param(
+    [string[]]$ComputerName,
+    [string]$ComputerListPath,
+    [string]$OutputRoot = (Join-Path (Get-Location).Path 'LotL_Inventory'),
+    [System.Management.Automation.PSCredential]$Credential,
+    [int]$ThrottleLimit = 10,
+    [int]$MaxScriptSizeKB = 1024,
+    [int]$MaxTotalScriptMB = 25,
+    [int]$MaxHashSizeMB = 512,
+    [int]$RecentDays = 30,
+    [int]$TimeoutMinutes = 45,
+    [switch]$UseSSL,
+    [switch]$SkipOfflineHives,
+    [switch]$SkipDrivers,
+    [switch]$SkipEventLogs,
+    [switch]$IncludeMicrosoftTaskXml
+)
+
+$ScriptVersion = '1.0'
+
+#region Collector (runs on each target, read only)
+$collector = {
+    param($Opts)
+    $ErrorActionPreference = 'SilentlyContinue'
+    $ProgressPreference    = 'SilentlyContinue'
+    $t0       = Get-Date
+    $sevRank  = @{ High = 0; Medium = 1; Low = 2; Info = 3 }
+    $sysRoot  = $env:SystemRoot
+    $sys32    = Join-Path $sysRoot 'System32'
+    $cutoff   = (Get-Date).ToUniversalTime().AddDays(-1 * [int]$Opts.RecentDays)
+    $G        = 'System.Collections.Generic.List[object]'
+    $findings = New-Object $G; $persist = New-Object $G; $taskRows = New-Object $G
+    $svcRows  = New-Object $G; $eventRows = New-Object $G; $taskXml = New-Object $G
+    $errors   = New-Object 'System.Collections.Generic.List[string]'
+    $fileCache = @{}; $scriptCache = @{}; $findKeys = @{}
+    $state    = @{ ScriptBytes = [int64]0 }
+    $sysInfo  = [ordered]@{ RecordType = 'SystemInfo'; ComputerName = $env:COMPUTERNAME }
+
+    $lolbinNames = 'powershell.exe','pwsh.exe','powershell_ise.exe','cmd.exe','wscript.exe','cscript.exe','mshta.exe','rundll32.exe','regsvr32.exe','msiexec.exe','certutil.exe','bitsadmin.exe','wmic.exe','installutil.exe','regasm.exe','regsvcs.exe','msbuild.exe','forfiles.exe','curl.exe','bash.exe','wsl.exe','schtasks.exe','sc.exe','reg.exe','netsh.exe','esentutl.exe','expand.exe','extrac32.exe','findstr.exe','ftp.exe','makecab.exe','msxsl.exe','odbcconf.exe','pcalua.exe','presentationhost.exe','cmstp.exe','mavinject.exe','diskshadow.exe','csc.exe','vbc.exe','jsc.exe','msdt.exe','hh.exe','infdefaultinstall.exe','ieexec.exe','at.exe','net.exe','net1.exe','wevtutil.exe','vssadmin.exe','bcdedit.exe','tar.exe','ssh.exe','scp.exe','regedit.exe'
+    $scriptExts  = '.ps1','.psm1','.vbs','.vbe','.js','.jse','.wsf','.wsh','.bat','.cmd','.hta','.sct','.py','.pl','.rb'
+    $masqNames   = 'svchost.exe','lsass.exe','csrss.exe','services.exe','winlogon.exe','smss.exe','wininit.exe','taskhostw.exe','spoolsv.exe','dllhost.exe','conhost.exe','rundll32.exe','cmd.exe','powershell.exe','explorer.exe','lsm.exe','audiodg.exe'
+    $suspPatterns = @(
+        @{ N='EncodedCommand';   S='High';   R='(?i)\s-(?:e|ec|en|enc|enco[a-z]*)\s+[A-Za-z0-9+/=]{16,}' },
+        @{ N='Base64Decode';     S='High';   R='(?i)frombase64string' },
+        @{ N='DownloadCradle';   S='High';   R='(?i)downloadstring|downloadfile|downloaddata|invoke-webrequest|\biwr\b|invoke-restmethod|\birm\b|net\.webclient|start-bitstransfer' },
+        @{ N='InvokeExpression'; S='High';   R='(?i)\biex\b|invoke-expression' },
+        @{ N='ScriptProtocol';   S='High';   R='(?i)javascript:|vbscript:|scrobj\.dll|regsvr32.*\s/i:|mshta.*https?:' },
+        @{ N='CertutilAbuse';    S='High';   R='(?i)certutil.*-(urlcache|decode|encode|decodehex)' },
+        @{ N='BitsadminAbuse';   S='High';   R='(?i)bitsadmin.*/(transfer|addfile|setnotifycmdline)' },
+        @{ N='WmicExec';         S='High';   R='(?i)wmic.*(process\s+call\s+create|/node:)' },
+        @{ N='RundllAbuse';      S='High';   R='(?i)rundll32.*(comsvcs\.dll|shellexec_rundll|advpack\.dll,\s*launchinfsection|url\.dll,\s*(openurl|fileprotocolhandler))' },
+        @{ N='HiddenWindow';     S='Medium'; R='(?i)-w(?:indowstyle)?\s+h(?:idden)?\b' },
+        @{ N='PolicyBypass';     S='Medium'; R='(?i)-ep\s+bypass|executionpolicy\s+(bypass|unrestricted)' },
+        @{ N='UrlInCommand';     S='Medium'; R='(?i)(https?|ftp)://' },
+        @{ N='Mshta';            S='Medium'; R='(?i)\bmshta(\.exe)?\b' },
+        @{ N='UncPath';          S='Low';    R='(?i)(^|\s|")\\\\[a-z0-9._$-]+\\' },
+        @{ N='NoProfile';        S='Low';    R='(?i)\s-nop(rofile)?\b' },
+        @{ N='CmdChain';         S='Low';    R='(?i)\bcmd(\.exe)?"?\s+/[ck]\b' }
+    )
+
+    function Add-Finding {
+        param([string]$Severity, [string]$Category, [string]$Item, [string]$Reason, [string]$Detail = '')
+        $k = "$Severity|$Category|$Item|$Reason"
+        if ($findKeys.ContainsKey($k)) { return }
+        $findKeys[$k] = 1
+        if ($Detail.Length -gt 1500) { $Detail = $Detail.Substring(0, 1500) + '...' }
+        $findings.Add([pscustomobject][ordered]@{ RecordType = 'Finding'; Severity = $Severity; Category = $Category; Item = $Item; Reason = $Reason; Detail = $Detail })
+    }
+    function Invoke-Section {
+        param([string]$Name, [scriptblock]$Body)
+        try { & $Body } catch { $errors.Add("[$Name] " + $_.Exception.Message) }
+    }
+    function Get-PatternHits {
+        param([string]$Text, [string[]]$Skip = @())
+        $names = New-Object 'System.Collections.Generic.List[string]'
+        $best = 'Info'
+        if ($Text) {
+            if ($Text.Length -gt 200000) { $Text = $Text.Substring(0, 200000) }
+            foreach ($p in $suspPatterns) {
+                if ($Skip -contains $p.N) { continue }
+                if ($Text -match $p.R) { $names.Add($p.N); if ($sevRank[$p.S] -lt $sevRank[$best]) { $best = $p.S } }
+            }
+        }
+        [pscustomobject]@{ Names = ($names -join ','); Severity = $best; Count = $names.Count }
+    }
+    function Get-PathRisk {
+        param([string]$p)
+        if (-not $p) { return '' }
+        if ($p -match '^\\\\') { return 'Network' }
+        if ($p -match '(?i)\\users\\[^\\]+\\(appdata|downloads|desktop|documents|music|pictures|videos|onedrive)(\\|$)' -or
+            $p -match '(?i)\\users\\public(\\|$)' -or $p -match '(?i)\\programdata(\\|$)' -or
+            $p -match '(?i)\\windows\\(temp|tasks|debug|fonts|help|tracing|registration)(\\|$)' -or
+            $p -match '(?i)\\(temp|tmp)(\\|$)' -or $p -match '(?i)\\perflogs(\\|$)' -or
+            $p -match '(?i)\\\$recycle\.bin(\\|$)' -or $p -match '(?i)\\system32\\(spool\\drivers\\color|tasks)(\\|$)') { return 'UserWritable' }
+        return 'Normal'
+    }
+    function Get-CnFromSubject {
+        param([string]$s)
+        if ($s -match 'CN=(?:"([^"]+)"|([^,]+))') { if ($Matches[1]) { return $Matches[1] } else { return $Matches[2].Trim() } }
+        return $s
+    }
+    function Expand-Vars {
+        param([string]$s, [string]$Profile = '')
+        if (-not $s) { return '' }
+        if ($Profile) {
+            $map = @{ '%USERPROFILE%' = $Profile; '%APPDATA%' = "$Profile\AppData\Roaming"; '%LOCALAPPDATA%' = "$Profile\AppData\Local"; '%TEMP%' = "$Profile\AppData\Local\Temp"; '%TMP%' = "$Profile\AppData\Local\Temp" }
+            foreach ($k in $map.Keys) { $s = [regex]::Replace($s, [regex]::Escape($k), $map[$k].Replace('$', '$$'), 'IgnoreCase') }
+        }
+        return [Environment]::ExpandEnvironmentVariables($s)
+    }
+    function Resolve-ExePath {
+        param([string]$Name)
+        if (-not $Name) { return $null }
+        if ($Name -match '^\\\\') { return $Name }
+        if (Test-Path -LiteralPath $Name -PathType Leaf) { return (Resolve-Path -LiteralPath $Name).ProviderPath }
+        if ($Name -notmatch '[\\/]') {
+            foreach ($c in @($Name, "$Name.exe")) {
+                $cmd = Get-Command $c -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($cmd) { return $cmd.Source }
+            }
+        } elseif ([IO.Path]::GetExtension($Name) -eq '') {
+            if (Test-Path -LiteralPath "$Name.exe" -PathType Leaf) { return "$Name.exe" }
+        }
+        return $null
+    }
+    function Resolve-DllPath {
+        param([string]$n)
+        $n = $n.Trim().Trim('"').Trim()
+        if (-not $n) { return '' }
+        if ($n -match '^(?:[a-zA-Z]:\\|\\\\)') { return $n }
+        foreach ($c in @((Join-Path $sys32 $n), (Join-Path $sys32 ($n + '.dll')), (Join-Path $sysRoot $n))) {
+            if (Test-Path -LiteralPath $c -PathType Leaf) { return $c }
+        }
+        return (Join-Path $sys32 $n)
+    }
+    function Split-CommandLine {
+        param([string]$Cmd, [string]$Profile = '')
+        if ([string]::IsNullOrWhiteSpace($Cmd)) { return $null }
+        $c = (Expand-Vars $Cmd $Profile).Trim()
+        $exe = $null; $a = ''
+        if ($c.StartsWith('"')) {
+            $end = $c.IndexOf('"', 1)
+            if ($end -gt 0) { $raw = $c.Substring(1, $end - 1); $a = $c.Substring($end + 1).Trim() } else { $raw = $c.Trim('"') }
+            $exe = Resolve-ExePath $raw
+            if (-not $exe) { $exe = $raw }
+        } else {
+            $tokens = @($c -split '\s+')
+            $found = $false
+            for ($i = 0; $i -lt $tokens.Count; $i++) {
+                $cand = ($tokens[0..$i] -join ' ')
+                $r = Resolve-ExePath $cand
+                if ($r) { $exe = $r; if ($i + 1 -lt $tokens.Count) { $a = ($tokens[($i + 1)..($tokens.Count - 1)] -join ' ') }; $found = $true; break }
+            }
+            if (-not $found) { $exe = $tokens[0]; if ($tokens.Count -gt 1) { $a = ($tokens[1..($tokens.Count - 1)] -join ' ') } }
+        }
+        [pscustomobject]@{ Raw = $Cmd; Expanded = $c; ExePath = $exe; Args = $a }
+    }
+
+    function Get-FileRecord {
+        param([string]$Path)
+        if ([string]::IsNullOrWhiteSpace($Path)) { return $null }
+        $key = $Path.ToLowerInvariant()
+        if ($fileCache.ContainsKey($key)) { return $fileCache[$key] }
+        $r = [ordered]@{ RecordType = 'Binary'; Path = $Path; Exists = $false; SizeBytes = ''; SHA256 = ''; MD5 = ''; SigStatus = ''; SigType = ''; Signer = ''; SignerSubject = ''; Issuer = ''; Thumbprint = ''; IsMicrosoft = $false; Company = ''; Product = ''; Description = ''; OriginalFilename = ''; FileVersion = ''; Created = ''; Modified = ''; RecentlyChanged = $false; ZoneId = ''; PathRisk = (Get-PathRisk $Path) }
+        if ($r.PathRisk -ne 'Network') {
+            $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+            if ($item -and -not $item.PSIsContainer) {
+                $r.Exists = $true; $r.SizeBytes = $item.Length
+                $r.Created = $item.CreationTimeUtc.ToString('s') + 'Z'; $r.Modified = $item.LastWriteTimeUtc.ToString('s') + 'Z'
+                $r.RecentlyChanged = ($item.CreationTimeUtc -gt $cutoff -or $item.LastWriteTimeUtc -gt $cutoff)
+                if ($item.Length -le ([int64]$Opts.MaxHashBytes)) {
+                    try { $r.SHA256 = (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash } catch { $r.SHA256 = 'ERR:' + $_.Exception.Message }
+                    try { $r.MD5 = (Get-FileHash -LiteralPath $Path -Algorithm MD5 -ErrorAction Stop).Hash } catch { $r.MD5 = '' }
+                } else { $r.SHA256 = 'SKIPPED_TOO_LARGE' }
+                try {
+                    $sig = Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop
+                    $r.SigStatus = [string]$sig.Status; $r.SigType = [string]$sig.SignatureType
+                    if ($sig.SignerCertificate) {
+                        $sub = $sig.SignerCertificate.Subject
+                        $r.SignerSubject = $sub; $r.Signer = Get-CnFromSubject $sub
+                        $r.Issuer = Get-CnFromSubject $sig.SignerCertificate.Issuer; $r.Thumbprint = $sig.SignerCertificate.Thumbprint
+                        $r.IsMicrosoft = ($sig.Status -eq 'Valid' -and $sub -match 'O=Microsoft Corporation')
+                    }
+                } catch { $r.SigStatus = 'Error' }
+                $vi = $item.VersionInfo
+                if ($vi) { $r.Company = [string]$vi.CompanyName; $r.Product = [string]$vi.ProductName; $r.Description = [string]$vi.FileDescription; $r.OriginalFilename = [string]$vi.OriginalFilename; $r.FileVersion = [string]$vi.FileVersion }
+                try { $z = Get-Content -LiteralPath $Path -Stream Zone.Identifier -ErrorAction Stop; $r.ZoneId = ($z -join ';') } catch {}
+            }
+        }
+        $o = [pscustomobject]$r
+        $fileCache[$key] = $o
+        return $o
+    }
+    function Test-Binary {
+        param($Rec, [string]$Category, [string]$Item)
+        if (-not $Rec) { return '' }
+        $flags = New-Object 'System.Collections.Generic.List[string]'
+        if ($Rec.PathRisk -eq 'Network') { Add-Finding 'Medium' $Category $Item 'Runs from a network (UNC) path, not inspected' $Rec.Path; return 'NetworkPath' }
+        if (-not $Rec.Exists) { Add-Finding 'Medium' $Category $Item 'Referenced file does not exist on disk' $Rec.Path; return 'TargetMissing' }
+        $risky = ($Rec.PathRisk -eq 'UserWritable')
+        switch ($Rec.SigStatus) {
+            'Valid' { if (-not $Rec.IsMicrosoft -and $risky) { $flags.Add('ThirdPartyInWritablePath'); Add-Finding 'Low' $Category $Item 'Signed third party file in a user writable location' $Rec.Path } }
+            'NotSigned' { $flags.Add('Unsigned'); $sv = 'Medium'; if ($risky) { $sv = 'High' }; Add-Finding $sv $Category $Item 'Unsigned binary' $Rec.Path }
+            'HashMismatch' { $flags.Add('SignatureHashMismatch'); Add-Finding 'High' $Category $Item 'Signature present but file content was modified (hash mismatch)' $Rec.Path }
+            default { $flags.Add("Sig:$($Rec.SigStatus)"); Add-Finding 'Medium' $Category $Item "Signature not trusted: $($Rec.SigStatus)" $Rec.Path }
+        }
+        $leaf = ''
+        try { $leaf = [IO.Path]::GetFileName($Rec.Path).ToLowerInvariant() } catch {}
+        if ($masqNames -contains $leaf -and $Rec.Path -notmatch '(?i)^[a-z]:\\windows\\') { $flags.Add('NameMasquerade'); Add-Finding 'High' $Category $Item "System binary name '$leaf' outside the Windows directory" $Rec.Path }
+        if ($Rec.OriginalFilename -and $Rec.Company -match 'Microsoft' -and $Rec.Path -notmatch '(?i)^[a-z]:\\windows\\' -and ([IO.Path]::GetFileName($Rec.Path) -ine $Rec.OriginalFilename)) {
+            $flags.Add('RenamedMsBinary'); Add-Finding 'Medium' $Category $Item "Microsoft binary renamed (original name $($Rec.OriginalFilename))" $Rec.Path
+        }
+        if ($Rec.RecentlyChanged -and -not $Rec.IsMicrosoft) { $flags.Add('Recent') }
+        return ($flags -join ',')
+    }
+
+    function Scan-ScriptContent {
+        param([string]$Path, [byte[]]$Bytes)
+        $n = [Math]::Min($Bytes.Length, 200000)
+        if ($n -lt 1) { return }
+        $enc = [Text.Encoding]::UTF8
+        if ($n -ge 2 -and $Bytes[0] -eq 0xFF -and $Bytes[1] -eq 0xFE) { $enc = [Text.Encoding]::Unicode }
+        $h = Get-PatternHits $enc.GetString($Bytes, 0, $n) @('CmdChain', 'NoProfile', 'UncPath')
+        if ($h.Count -gt 0) { Add-Finding $h.Severity 'ScriptContent' $Path "Collected script content matches: $($h.Names)" '' }
+    }
+    function New-ScriptEntry {
+        param([string]$Path, $Rec)
+        $e = [ordered]@{ RecordType = 'Script'; OriginalPath = $Path; Exists = $Rec.Exists; SizeBytes = $Rec.SizeBytes; SHA256 = $Rec.SHA256; SigStatus = $Rec.SigStatus; Signer = $Rec.Signer; Modified = $Rec.Modified; PathRisk = $Rec.PathRisk; CopyStatus = ''; ContentBase64 = ''; Sources = (New-Object 'System.Collections.Generic.List[string]') }
+        return $e
+    }
+    function Register-Script {
+        param([string]$Path, [string]$Source, [string]$SourceItem)
+        $k = $Path.ToLowerInvariant()
+        if ($scriptCache.ContainsKey($k)) { $scriptCache[$k].Sources.Add("$Source|$SourceItem"); return $scriptCache[$k] }
+        $rec = Get-FileRecord $Path
+        $e = New-ScriptEntry $Path $rec
+        $e.Sources.Add("$Source|$SourceItem")
+        if (-not $rec.Exists) { $e.CopyStatus = 'NotFound' }
+        elseif ([int64]$rec.SizeBytes -gt [int64]$Opts.MaxScriptBytes) { $e.CopyStatus = 'SkippedTooLarge' }
+        elseif (($state.ScriptBytes + [int64]$rec.SizeBytes) -gt [int64]$Opts.MaxTotalScriptBytes) { $e.CopyStatus = 'SkippedTotalCap' }
+        else {
+            try {
+                $bytes = [IO.File]::ReadAllBytes($Path)
+                $e.ContentBase64 = [Convert]::ToBase64String($bytes); $e.CopyStatus = 'Copied'
+                $state.ScriptBytes += $bytes.Length
+                Scan-ScriptContent $Path $bytes
+            } catch { $e.CopyStatus = 'ReadError: ' + $_.Exception.Message }
+        }
+        $scriptCache[$k] = $e
+        return $e
+    }
+    function Register-ScriptText {
+        param([string]$Id, [string]$Text, [string]$Source, [string]$SourceItem)
+        if (-not $Text) { return }
+        $k = $Id.ToLowerInvariant()
+        if ($scriptCache.ContainsKey($k)) { return }
+        $bytes = [Text.Encoding]::UTF8.GetBytes($Text)
+        $sha = [BitConverter]::ToString(([Security.Cryptography.SHA256]::Create()).ComputeHash($bytes)).Replace('-', '')
+        $rec = [pscustomobject]@{ Exists = $true; SizeBytes = $bytes.Length; SHA256 = $sha; SigStatus = 'N/A'; Signer = ''; Modified = ''; PathRisk = '' }
+        $e = New-ScriptEntry $Id $rec
+        $e.Sources.Add("$Source|$SourceItem")
+        $e.ContentBase64 = [Convert]::ToBase64String($bytes); $e.CopyStatus = 'Copied'
+        Scan-ScriptContent $Id $bytes
+        $scriptCache[$k] = $e
+    }
+    function Get-ScriptRefs {
+        param([string]$Text, [string]$Profile, [string]$WorkDir, [string]$Category, [string]$Item)
+        $result = New-Object 'System.Collections.Generic.List[string]'
+        if ([string]::IsNullOrWhiteSpace($Text)) { return @() }
+        $t = Expand-Vars $Text $Profile
+        $x = 'ps1|psm1|vbs|vbe|jse?|wsf|wsh|bat|cmd|hta|sct|py|pl|rb'
+        $patterns = @(
+            ('"([^"]+\.(?:{0}))"' -f $x),
+            ("'([^']+\.(?:{0}))'" -f $x),
+            ('([a-zA-Z]:\\[^\s"''<>|,;]+\.(?:{0}))' -f $x),
+            ('(\\\\[^\s"''<>|,;]+\.(?:{0}))' -f $x),
+            ('(?<![\\/\w:.\-])([\w.\-]+\.(?:{0}))(?![\w])' -f $x)
+        )
+        $cands = New-Object 'System.Collections.Generic.List[string]'
+        foreach ($p in $patterns) { foreach ($m in [regex]::Matches($t, $p, 'IgnoreCase')) { $cands.Add($m.Groups[1].Value.Trim()) } }
+        foreach ($c in ($cands | Select-Object -Unique)) {
+            $full = $null
+            if ($c -match '^\\\\') { Add-Finding 'Low' $Category $Item 'References a script on a network share (not collected)' $c; continue }
+            if ($c -match '^[a-zA-Z]:\\') {
+                if (Test-Path -LiteralPath $c -PathType Leaf) { $full = $c }
+                else { Add-Finding 'Medium' $Category $Item 'Referenced script not found on disk (possibly removed payload)' $c }
+            } else {
+                foreach ($base in @($WorkDir, $sys32, $sysRoot)) {
+                    if ($base) { $try = Join-Path $base $c; if (Test-Path -LiteralPath $try -PathType Leaf) { $full = $try; break } }
+                }
+            }
+            if ($full) { $result.Add($full) }
+        }
+        return @($result)
+    }
+    function Inspect-Exec {
+        param([string]$ExePath, [string]$CmdArgs, [string]$Raw, [string]$Category, [string]$Item, [string]$Profile = '', [string]$WorkDir = '')
+        $out = [ordered]@{ Rec = $null; Flags = ''; ScriptRefs = ''; IsLolbin = $false }
+        if (-not $ExePath) { return [pscustomobject]$out }
+        $flags = New-Object 'System.Collections.Generic.List[string]'
+        $rec = Get-FileRecord $ExePath
+        $out.Rec = $rec
+        $leaf = ''
+        try { $leaf = [IO.Path]::GetFileName($ExePath).ToLowerInvariant() } catch {}
+        $bf = Test-Binary $rec $Category $Item
+        if ($bf) { $flags.Add($bf) }
+        if ($lolbinNames -contains $leaf) { $flags.Add('LOLBin'); $out.IsLolbin = $true }
+        $cl = Get-PatternHits $Raw
+        if ($cl.Count -gt 0) { $flags.Add("Pattern:$($cl.Names)"); Add-Finding $cl.Severity $Category $Item "Suspicious command line pattern(s): $($cl.Names)" $Raw }
+        $refs = New-Object 'System.Collections.Generic.List[string]'
+        $ext = ''
+        try { $ext = [IO.Path]::GetExtension($ExePath).ToLowerInvariant() } catch {}
+        if (($scriptExts -contains $ext) -and $rec.Exists) { $refs.Add($ExePath) }
+        foreach ($r in @(Get-ScriptRefs $CmdArgs $Profile $WorkDir $Category $Item)) { $refs.Add($r) }
+        $m = [regex]::Match($Raw, '(?i)\s-(?:e|ec|en|enc|enco[a-z]*)\s+([A-Za-z0-9+/=]{16,})')
+        if ($m.Success) {
+            try {
+                $dec = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($m.Groups[1].Value))
+                Register-ScriptText "encoded-command://$Category/$Item" $dec $Category $Item
+                $flags.Add('DecodedPayloadSaved')
+            } catch {}
+        }
+        $uniq = @($refs | Select-Object -Unique)
+        foreach ($r in $uniq) {
+            $sr = Register-Script $r $Category $Item
+            if ($sr -and $sr.PathRisk -eq 'UserWritable') { Add-Finding 'Medium' $Category $Item 'Autostart runs a script from a user writable location' $r }
+        }
+        $out.Flags = ($flags -join ','); $out.ScriptRefs = ($uniq -join '; ')
+        return [pscustomobject]$out
+    }
+    function Set-RowFile {
+        param($Row, $Rec)
+        if (-not $Rec) { return }
+        $Row.ExePath = $Rec.Path; $Row.Exists = $Rec.Exists; $Row.SizeBytes = $Rec.SizeBytes; $Row.SHA256 = $Rec.SHA256
+        $Row.MD5 = $Rec.MD5; $Row.SigStatus = $Rec.SigStatus; $Row.Signer = $Rec.Signer
+    }
+    function Add-Persist {
+        param([string]$Category, [string]$Scope, [string]$Location, [string]$Name, $Value, [string]$Kind = 'Command', [string]$Profile = '', [string]$WorkDir = '', [string]$Note = '')
+        $Location = $Location -replace 'HuntTmp_', ''
+        $vals = @()
+        if ($Value -is [array]) { $vals = @($Value | ForEach-Object { [string]$_ }) } elseif ($null -ne $Value) { $vals = @([string]$Value) }
+        $vals = @($vals | Where-Object { $_ -and $_.Trim() -ne '' -and $_.Trim() -ne '""' })
+        if ($vals.Count -eq 0) { return }
+        if ($Kind -eq 'CommandList') { $vals = @($vals | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }); $Kind = 'Command' }
+        if ($Kind -eq 'Dll') { $vals = @($vals | ForEach-Object { $_ -split '[;,]+' } | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -ne '""' }) }
+        foreach ($v in $vals) {
+            $shown = $v; if ($shown.Length -gt 2000) { $shown = $shown.Substring(0, 2000) + '...' }
+            $row = [ordered]@{ RecordType = 'Persistence'; Category = $Category; Scope = $Scope; Location = $Location; Name = $Name; Value = $shown; Kind = $Kind; ExePath = ''; Exists = ''; SizeBytes = ''; SHA256 = ''; MD5 = ''; SigStatus = ''; Signer = ''; IsLolbin = ''; ScriptRefs = ''; Flags = ''; Note = $Note }
+            $item = "$Category | $Scope | $Name"
+            try {
+                if ($Kind -eq 'Command') {
+                    $p = Split-CommandLine $v $Profile
+                    if ($p -and $p.ExePath) {
+                        $x = Inspect-Exec -ExePath $p.ExePath -CmdArgs $p.Args -Raw $p.Expanded -Category $Category -Item $item -Profile $Profile -WorkDir $WorkDir
+                        Set-RowFile $row $x.Rec
+                        $row.IsLolbin = $x.IsLolbin; $row.ScriptRefs = $x.ScriptRefs; $row.Flags = $x.Flags
+                    }
+                } elseif ($Kind -eq 'Dll') {
+                    $rec = Get-FileRecord (Resolve-DllPath (Expand-Vars $v $Profile))
+                    Set-RowFile $row $rec
+                    $row.Flags = Test-Binary $rec $Category $item
+                }
+            } catch { $errors.Add("[Add-Persist $Category] " + $_.Exception.Message) }
+            $persist.Add([pscustomobject]$row)
+        }
+    }
+    function Get-RegProps {
+        param([string]$Path)
+        $p = Get-ItemProperty -LiteralPath $Path -ErrorAction SilentlyContinue
+        if (-not $p) { return @() }
+        return @($p.PSObject.Properties | Where-Object { $_.Name -notmatch '^PS(Path|ParentPath|ChildName|Drive|Provider)$' })
+    }
+    function Scan-RunKey {
+        param([string]$Path, [string]$Scope, [string]$Profile = '')
+        $cat = 'Run'; if ($Path -match 'RunOnce') { $cat = 'RunOnce' }
+        foreach ($pr in (Get-RegProps $Path)) { Add-Persist -Category $cat -Scope $Scope -Location $Path -Name $pr.Name -Value $pr.Value -Profile $Profile }
+        if ($Path -match 'RunOnceEx$') {
+            foreach ($sk in (Get-ChildItem -LiteralPath $Path -ErrorAction SilentlyContinue)) {
+                foreach ($pr in (Get-RegProps $sk.PSPath)) { Add-Persist -Category 'RunOnce' -Scope $Scope -Location $sk.Name -Name $pr.Name -Value $pr.Value -Profile $Profile }
+            }
+        }
+    }
+    function Scan-Named {
+        param([string]$Path, [string[]]$Names, [string]$Category, [string]$Scope, [string]$Profile = '', [string]$FindSev = '', [string]$Why = '', [string]$Kind = 'Command')
+        $props = Get-ItemProperty -LiteralPath $Path -ErrorAction SilentlyContinue
+        if (-not $props) { return }
+        foreach ($n in $Names) {
+            $pp = $props.PSObject.Properties[$n]
+            if ($pp -and $null -ne $pp.Value -and ([string]($pp.Value -join '')) -ne '') {
+                if ($FindSev) { Add-Finding $FindSev $Category "$Scope | $Path\$n" $Why ([string]($pp.Value -join ' ')) }
+                Add-Persist -Category $Category -Scope $Scope -Location $Path -Name $n -Value $pp.Value -Kind $Kind -Profile $Profile
+            }
+        }
+    }
+    function Scan-SubKeyValue {
+        param([string]$Path, [string[]]$Names, [string]$Category, [string]$Scope, [string]$Kind = 'Command', [string]$FindSev = '', [string]$Why = '')
+        foreach ($sk in (Get-ChildItem -LiteralPath $Path -ErrorAction SilentlyContinue)) {
+            $leaf = Split-Path $sk.Name -Leaf
+            foreach ($n in $Names) {
+                $pp = (Get-ItemProperty -LiteralPath $sk.PSPath -ErrorAction SilentlyContinue).PSObject.Properties[$n]
+                if ($pp -and $pp.Value) {
+                    if ($FindSev) { Add-Finding $FindSev $Category "$Scope | $leaf\$n" $Why ([string]($pp.Value -join ' ')) }
+                    Add-Persist -Category $Category -Scope $Scope -Location $sk.Name -Name "$leaf\$n" -Value $pp.Value -Kind $Kind
+                }
+            }
+        }
+    }
+    function Scan-StartupFolder {
+        param([string]$Folder, [string]$Scope, [string]$Profile = '')
+        if (-not (Test-Path -LiteralPath $Folder)) { return }
+        foreach ($f in (Get-ChildItem -LiteralPath $Folder -Force -File -ErrorAction SilentlyContinue)) {
+            if ($f.Name -ieq 'desktop.ini') { continue }
+            if ($f.Extension -ieq '.lnk') {
+                $cmd = ''; $wd = ''
+                try {
+                    if (-not $script:wsh) { $script:wsh = New-Object -ComObject WScript.Shell }
+                    $lnk = $script:wsh.CreateShortcut($f.FullName)
+                    if ($lnk.TargetPath) { $cmd = ('"{0}" {1}' -f $lnk.TargetPath, $lnk.Arguments).Trim() }
+                    $wd = $lnk.WorkingDirectory
+                } catch {}
+                Add-Persist -Category 'StartupFolder' -Scope $Scope -Location $Folder -Name $f.Name -Value $cmd -Profile $Profile -WorkDir $wd -Note 'Shortcut target'
+            } else {
+                Add-Finding 'Medium' 'StartupFolder' "$Scope | $($f.Name)" 'Non-shortcut file placed directly in a startup folder' $f.FullName
+                Add-Persist -Category 'StartupFolder' -Scope $Scope -Location $Folder -Name $f.Name -Value ('"' + $f.FullName + '"') -Profile $Profile
+            }
+        }
+    }
+
+    #---------------- System info ----------------
+    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    $sysInfo.ScanUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $sysInfo.IsElevated = $isAdmin
+    $sysInfo.PSVersion = $PSVersionTable.PSVersion.ToString()
+    $sysInfo.ScanStartUtc = $t0.ToUniversalTime().ToString('s') + 'Z'
+    $sysInfo.RecentDays = $Opts.RecentDays
+    if (-not $isAdmin) { Add-Finding 'High' 'Collection' 'Elevation' 'Collector is not elevated; results are incomplete' '' }
+    Invoke-Section 'SystemInfo' {
+        $os = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
+        $cs = Get-CimInstance Win32_ComputerSystem -ErrorAction Stop
+        $sysInfo.OS = $os.Caption; $sysInfo.Version = $os.Version; $sysInfo.Build = $os.BuildNumber
+        $sysInfo.Architecture = $os.OSArchitecture; $sysInfo.InstallDateUtc = $os.InstallDate.ToUniversalTime().ToString('s') + 'Z'
+        $sysInfo.LastBootUtc = $os.LastBootUpTime.ToUniversalTime().ToString('s') + 'Z'
+        $sysInfo.Domain = $cs.Domain; $sysInfo.PartOfDomain = $cs.PartOfDomain; $sysInfo.LoggedOnUser = $cs.UserName
+    }
+    Invoke-Section 'LocalAdmins' {
+        $g = Get-LocalGroup -SID 'S-1-5-32-544' -ErrorAction Stop
+        $sysInfo.LocalAdmins = ((Get-LocalGroupMember -Group $g.Name -ErrorAction Stop | ForEach-Object { $_.Name }) -join '; ')
+        $sysInfo.LocalUsers = ((Get-LocalUser -ErrorAction Stop | ForEach-Object { "$($_.Name)(enabled=$($_.Enabled);pwdset=$($_.PasswordLastSet))" }) -join '; ')
+    }
+    Invoke-Section 'Defender' {
+        $mp = Get-MpPreference -ErrorAction Stop
+        $sysInfo.DefenderRealtimeDisabled = $mp.DisableRealtimeMonitoring
+        foreach ($pair in @(@('ExclusionPath', $mp.ExclusionPath), @('ExclusionProcess', $mp.ExclusionProcess), @('ExclusionExtension', $mp.ExclusionExtension))) {
+            foreach ($v in @($pair[1])) { if ($v) { Add-Finding 'Medium' 'Defender' "$($pair[0]): $v" 'Microsoft Defender exclusion configured' $v } }
+        }
+        if ($mp.DisableRealtimeMonitoring) { Add-Finding 'Medium' 'Defender' 'RealtimeMonitoring' 'Defender real-time monitoring is disabled (check for another AV)' '' }
+    }
+
+    #---------------- Scheduled tasks ----------------
+    Invoke-Section 'ScheduledTasks' {
+        $all = Get-ScheduledTask -ErrorAction Stop
+        $seen = @{}
+        foreach ($t in $all) {
+            $full = $t.TaskPath + $t.TaskName
+            $seen[$full.ToLowerInvariant()] = $true
+            $info = Get-ScheduledTaskInfo -TaskName $t.TaskName -TaskPath $t.TaskPath -ErrorAction SilentlyContinue
+            $isMs = ($t.TaskPath -like '\Microsoft\*')
+            $trig = (@($t.Triggers) | ForEach-Object { ($_.CimClass.CimClassName -replace '^MSFT_Task', '' -replace 'Trigger$', '') }) -join ','
+            $hidden = [bool]$t.Settings.Hidden
+            $item = "Task $full"
+            if ($hidden -and -not $isMs) { Add-Finding 'Medium' 'ScheduledTask' $item 'Hidden task outside the Microsoft task folder' '' }
+            if ($Opts.IncludeMicrosoftTaskXml -or -not $isMs) {
+                try { $taskXml.Add([pscustomobject]@{ RecordType = 'TaskXml'; Name = $full; Xml = [string](Export-ScheduledTask -TaskName $t.TaskName -TaskPath $t.TaskPath -ErrorAction Stop) }) } catch {}
+            }
+            $actions = @($t.Actions)
+            if ($actions.Count -eq 0) { $actions = @($null) }
+            $idx = 0
+            foreach ($a in $actions) {
+                $idx++
+                $row = [ordered]@{ RecordType = 'Task'; TaskPath = $t.TaskPath; TaskName = $t.TaskName; State = [string]$t.State; Enabled = ([string]$t.State -ne 'Disabled'); RunAs = [string]$t.Principal.UserId; RunLevel = [string]$t.Principal.RunLevel; LogonType = [string]$t.Principal.LogonType; Hidden = $hidden; Triggers = $trig; Author = [string]$t.Author; Registered = [string]$t.Date; ActionIndex = $idx; ActionType = ''; Execute = ''; Arguments = ''; WorkingDirectory = ''; ExePath = ''; Exists = ''; SizeBytes = ''; SHA256 = ''; MD5 = ''; SigStatus = ''; Signer = ''; IsLolbin = ''; ScriptRefs = ''; Flags = ''; LastRun = [string]$info.LastRunTime; LastResult = [string]$info.LastTaskResult; NextRun = [string]$info.NextRunTime }
+                try {
+                    if ($a -and $a.PSObject.Properties['Execute'] -and $a.Execute) {
+                        $row.ActionType = 'Exec'; $row.Execute = [string]$a.Execute; $row.Arguments = [string]$a.Arguments; $row.WorkingDirectory = [string]$a.WorkingDirectory
+                        $ex = Expand-Vars ([string]$a.Execute).Trim().Trim('"')
+                        $exe = Resolve-ExePath $ex; if (-not $exe) { $exe = $ex }
+                        $wd = Expand-Vars ([string]$a.WorkingDirectory)
+                        $x = Inspect-Exec -ExePath $exe -CmdArgs (Expand-Vars ([string]$a.Arguments)) -Raw ("$exe " + (Expand-Vars ([string]$a.Arguments))) -Category 'ScheduledTask' -Item $item -WorkDir $wd
+                        Set-RowFile $row $x.Rec; $row.IsLolbin = $x.IsLolbin; $row.ScriptRefs = $x.ScriptRefs; $row.Flags = $x.Flags
+                    } elseif ($a -and $a.PSObject.Properties['ClassId']) {
+                        $row.ActionType = 'ComHandler'; $row.Execute = [string]$a.ClassId
+                        $dllRaw = (Get-Item -LiteralPath ("HKLM:\SOFTWARE\Classes\CLSID\" + $a.ClassId + "\InprocServer32") -ErrorAction SilentlyContinue).GetValue('')
+                        if ($dllRaw) { $rec = Get-FileRecord (Resolve-DllPath (Expand-Vars $dllRaw)); Set-RowFile $row $rec; $row.Flags = Test-Binary $rec 'ScheduledTask' $item }
+                    }
+                } catch { $errors.Add("[Task $full] " + $_.Exception.Message) }
+                $taskRows.Add([pscustomobject]$row)
+            }
+        }
+        # Tasks present in the registry cache but hidden from enumeration, or lacking a security descriptor
+        $tree = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache\Tree'
+        foreach ($k in (Get-ChildItem -LiteralPath $tree -Recurse -ErrorAction SilentlyContinue)) {
+            $p = Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction SilentlyContinue
+            if (-not $p.PSObject.Properties['Id']) { continue }
+            $rel = $k.Name.Substring($k.Name.IndexOf('\Tree\') + 5)
+            if (-not $p.PSObject.Properties['SD']) { Add-Finding 'High' 'ScheduledTask' "Task \$rel" 'Task has no security descriptor in TaskCache (technique used to hide tasks from schtasks and the Task Scheduler UI)' $k.Name }
+            if (-not $seen.ContainsKey(('\' + $rel).ToLowerInvariant())) { Add-Finding 'High' 'ScheduledTask' "Task \$rel" 'Task is registered in TaskCache but not returned by task enumeration' $k.Name }
+        }
+        foreach ($j in (Get-ChildItem -LiteralPath (Join-Path $sysRoot 'Tasks') -Filter *.job -Force -File -ErrorAction SilentlyContinue)) {
+            Add-Finding 'Medium' 'ScheduledTask' "Legacy job $($j.Name)" 'Legacy .job task file present' $j.FullName
+            Add-Persist -Category 'LegacyJob' -Scope 'Machine' -Location $j.DirectoryName -Name $j.Name -Value $j.FullName -Kind 'Info'
+        }
+    }
+
+    #---------------- Services and drivers ----------------
+    Invoke-Section 'Services' {
+        $svcs = New-Object System.Collections.ArrayList
+        foreach ($s in @(Get-CimInstance Win32_Service -ErrorAction Stop)) { [void]$svcs.Add($s) }
+        if (-not $Opts.SkipDrivers) { foreach ($s in @(Get-CimInstance Win32_SystemDriver -ErrorAction SilentlyContinue)) { [void]$svcs.Add($s) } }
+        $known = @{}
+        $badHosts = 'cmd.exe','powershell.exe','pwsh.exe','wscript.exe','cscript.exe','mshta.exe','rundll32.exe','regsvr32.exe'
+        foreach ($s in $svcs) {
+            $name = [string]$s.Name; $known[$name.ToLowerInvariant()] = 1
+            $isDrv = ($s.CimClass.CimClassName -eq 'Win32_SystemDriver')
+            if ($isDrv -and $s.StartMode -eq 'Disabled') { continue }
+            $rk = "HKLM:\SYSTEM\CurrentControlSet\Services\$name"
+            $reg = Get-ItemProperty -LiteralPath $rk -ErrorAction SilentlyContinue
+            $dllRaw = (Get-ItemProperty -LiteralPath "$rk\Parameters" -ErrorAction SilentlyContinue).ServiceDll
+            $raw = [string]$s.PathName
+            $norm = $raw.Trim()
+            if ($norm.StartsWith('\??\')) { $norm = $norm.Substring(4) }
+            if ($norm -match '(?i)^\\SystemRoot\\') { $norm = $sysRoot + $norm.Substring(11) }
+            elseif ($norm -match '(?i)^system32\\') { $norm = "$sysRoot\$norm" }
+            $item = "Service $name"
+            $row = [ordered]@{ RecordType = 'Service'; Kind = $(if ($isDrv) { 'Driver' } else { 'Service' }); Name = $name; DisplayName = [string]$s.DisplayName; State = [string]$s.State; StartMode = [string]$s.StartMode; DelayedAutoStart = [string]$reg.DelayedAutostart; Account = [string]$s.StartName; ProcessId = $s.ProcessId; PathName = $raw; ExePath = ''; Exists = ''; SizeBytes = ''; SHA256 = ''; MD5 = ''; SigStatus = ''; Signer = ''; PathRisk = ''; ServiceDll = [string]$dllRaw; DllSigStatus = ''; DllSigner = ''; DllSHA256 = ''; FailureCommand = [string]$reg.FailureCommand; Created = ''; Flags = ''; Description = '' }
+            if ($s.Description) { $d = [string]$s.Description; if ($d.Length -gt 200) { $d = $d.Substring(0, 200) }; $row.Description = $d }
+            $fl = New-Object 'System.Collections.Generic.List[string]'
+            try {
+                $p = Split-CommandLine $norm
+                if ($p -and $p.ExePath) {
+                    $x = Inspect-Exec -ExePath $p.ExePath -CmdArgs $p.Args -Raw $p.Expanded -Category 'Service' -Item $item
+                    Set-RowFile $row $x.Rec
+                    if ($x.Rec) { $row.PathRisk = $x.Rec.PathRisk; $row.Created = $x.Rec.Created }
+                    if ($x.Flags) { $fl.Add($x.Flags) }
+                    $leaf = ''; try { $leaf = [IO.Path]::GetFileName($p.ExePath).ToLowerInvariant() } catch {}
+                    if ($p.ExePath -match '\s' -and $raw -notmatch '^\s*"') { $fl.Add('UnquotedPath'); Add-Finding 'Low' 'Service' $item 'Unquoted service path containing spaces' $raw }
+                    if ($badHosts -contains $leaf) { $fl.Add('InterpreterAsService'); Add-Finding 'High' 'Service' $item 'Service binary is a shell, script host or LOLBin launcher' $raw }
+                    if ($row.Account -match '(?i)localsystem' -and $row.StartMode -eq 'Auto' -and $row.PathRisk -eq 'UserWritable') { $fl.Add('SystemAutoFromWritable'); Add-Finding 'High' 'Service' $item 'LocalSystem auto-start service runs from a user writable location' $raw }
+                    if ($leaf -eq 'svchost.exe' -and -not $dllRaw -and -not $isDrv) { $fl.Add('SvchostNoServiceDll'); Add-Finding 'Low' 'Service' $item 'svchost-hosted service without a registered ServiceDll' $raw }
+                }
+                if ($dllRaw) {
+                    $dr = Get-FileRecord (Resolve-DllPath (Expand-Vars ([string]$dllRaw)))
+                    if ($dr) { $row.DllSigStatus = $dr.SigStatus; $row.DllSigner = $dr.Signer; $row.DllSHA256 = $dr.SHA256; $df = Test-Binary $dr 'ServiceDll' $item; if ($df) { $fl.Add("Dll:$df") } }
+                }
+                if ($reg.FailureCommand) {
+                    $fl.Add('FailureCommand'); Add-Finding 'High' 'Service' $item 'Service has a failure recovery command configured' ([string]$reg.FailureCommand)
+                    $fp = Split-CommandLine ([string]$reg.FailureCommand)
+                    if ($fp -and $fp.ExePath) { [void](Inspect-Exec -ExePath $fp.ExePath -CmdArgs $fp.Args -Raw $fp.Expanded -Category 'ServiceFailureCommand' -Item $item) }
+                }
+            } catch { $errors.Add("[Service $name] " + $_.Exception.Message) }
+            $row.Flags = ($fl -join ',')
+            $svcRows.Add([pscustomobject]$row)
+        }
+        # Services present in the registry but not returned by the Service Control Manager
+        foreach ($k in (Get-ChildItem -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services' -ErrorAction SilentlyContinue)) {
+            $n = Split-Path $k.Name -Leaf
+            if ($known.ContainsKey($n.ToLowerInvariant())) { continue }
+            $kp = Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction SilentlyContinue
+            if (-not $kp.ImagePath -or $null -eq $kp.Type) { continue }
+            $isDrvType = (([int]$kp.Type) -band 0x0B) -ne 0
+            if ($isDrvType -and $Opts.SkipDrivers) { continue }
+            if ([int]$kp.Start -gt 4) { continue }
+            Add-Finding 'Medium' 'Service' "Service $n" 'Registry service key not enumerated by the Service Control Manager (possible hidden service)' ([string]$kp.ImagePath)
+        }
+    }
+
+    #---------------- Machine registry autostarts ----------------
+    Invoke-Section 'MachineRegistry' {
+        $M = 'Machine'
+        $cv = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion'
+        $wcv = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion'
+        foreach ($k in "$cv\Run", "$cv\RunOnce", "$cv\RunOnceEx", "$cv\RunServices", "$cv\RunServicesOnce", "$cv\Policies\Explorer\Run", "$wcv\Run", "$wcv\RunOnce", "$wcv\Policies\Explorer\Run") { Scan-RunKey $k $M }
+
+        $wl = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+        $wp = Get-ItemProperty -LiteralPath $wl -ErrorAction SilentlyContinue
+        if ($wp.Shell -and $wp.Shell -ine 'explorer.exe') { Add-Finding 'High' 'Winlogon' 'Shell' 'Winlogon Shell is not the default explorer.exe' ([string]$wp.Shell) }
+        if ($wp.Userinit -and (([string]$wp.Userinit -replace ',\s*$', '') -ine "$sys32\userinit.exe")) { Add-Finding 'High' 'Winlogon' 'Userinit' 'Winlogon Userinit differs from the default' ([string]$wp.Userinit) }
+        Add-Persist -Category 'Winlogon' -Scope $M -Location $wl -Name 'Shell' -Value $wp.Shell -Kind 'CommandList'
+        Add-Persist -Category 'Winlogon' -Scope $M -Location $wl -Name 'Userinit' -Value $wp.Userinit -Kind 'CommandList'
+        Scan-Named $wl @('Taskman', 'AppSetup', 'GinaDLL') 'Winlogon' $M '' 'High' 'Uncommon Winlogon launch value is set'
+        Scan-SubKeyValue "$wl\Notify" @('DLLName') 'Winlogon' $M 'Dll' 'High' 'Winlogon Notify package present'
+
+        foreach ($k in 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion\Windows') {
+            Scan-Named $k @('AppInit_DLLs') 'AppInit' $M '' 'High' 'AppInit_DLLs is populated (DLL injected into user32 processes)' 'Dll'
+            Scan-Named $k @('Load', 'Run') 'WindowsLoadRun' $M '' 'High' 'Windows Load/Run value is set'
+        }
+        $sm = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager'
+        $be = (Get-ItemProperty -LiteralPath $sm -ErrorAction SilentlyContinue).BootExecute
+        if ($be -and (($be -join ' ').Trim() -ine 'autocheck autochk *')) { Add-Finding 'High' 'SessionManager' 'BootExecute' 'BootExecute differs from the default' ($be -join ' ') }
+        Add-Persist -Category 'SessionManager' -Scope $M -Location $sm -Name 'BootExecute' -Value ($be -join ' ') -Kind 'Info'
+        Scan-Named $sm @('SetupExecute', 'PlatformExecute', 'Execute', 'S0InitialCommand') 'SessionManager' $M '' 'High' 'Session Manager early-boot execution value is set'
+        $ac = Get-RegProps "$sm\AppCertDlls"
+        foreach ($pr in $ac) { Add-Finding 'High' 'AppCertDlls' $pr.Name 'AppCertDlls entry present' ([string]$pr.Value); Add-Persist -Category 'AppCertDlls' -Scope $M -Location "$sm\AppCertDlls" -Name $pr.Name -Value $pr.Value -Kind 'Dll' }
+        Scan-Named 'HKLM:\SYSTEM\CurrentControlSet\Control\SafeBoot' @('AlternateShell') 'SafeBoot' $M '' '' '' 'Command'
+
+        $lsa = 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa'
+        Scan-Named $lsa @('Authentication Packages', 'Security Packages', 'Notification Packages') 'LSA' $M '' '' '' 'Dll'
+        Scan-SubKeyValue 'HKLM:\SYSTEM\CurrentControlSet\Control\Print\Monitors' @('Driver') 'PrintMonitor' $M 'Dll'
+        Scan-SubKeyValue 'HKLM:\SYSTEM\CurrentControlSet\Services\W32Time\TimeProviders' @('DllName') 'TimeProvider' $M 'Dll'
+        foreach ($pr in (Get-RegProps 'HKLM:\SOFTWARE\Microsoft\NetSh')) { Add-Persist -Category 'NetshHelper' -Scope $M -Location 'HKLM:\SOFTWARE\Microsoft\NetSh' -Name $pr.Name -Value $pr.Value -Kind 'Dll' }
+        Scan-SubKeyValue 'HKLM:\SOFTWARE\Microsoft\Active Setup\Installed Components' @('StubPath') 'ActiveSetup' $M
+        Scan-SubKeyValue 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Active Setup\Installed Components' @('StubPath') 'ActiveSetup' $M
+        foreach ($k in 'HKLM:\SOFTWARE\Microsoft\Command Processor', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Command Processor') { Scan-Named $k @('AutoRun') 'CmdAutoRun' $M '' 'High' 'Command Processor AutoRun runs on every cmd.exe start' }
+        $ifeo = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options'
+        Scan-SubKeyValue $ifeo @('Debugger') 'IFEO' $M 'Command' 'High' 'Image File Execution Options debugger hijack'
+        Scan-SubKeyValue $ifeo @('VerifierDlls') 'IFEO' $M 'Dll' 'High' 'IFEO VerifierDlls set'
+        Scan-SubKeyValue 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SilentProcessExit' @('MonitorProcess') 'SilentProcessExit' $M 'Command' 'High' 'SilentProcessExit monitor process set'
+        Scan-SubKeyValue 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\InstalledSDB' @('DatabasePath') 'AppCompatShim' $M 'Dll' 'Medium' 'Custom application compatibility shim database installed'
+        foreach ($k in (Get-ChildItem -LiteralPath "$cv\Group Policy\Scripts" -Recurse -ErrorAction SilentlyContinue)) {
+            foreach ($pr in (Get-RegProps $k.PSPath | Where-Object { $_.Name -eq 'Script' })) { Add-Persist -Category 'GPScript' -Scope $M -Location $k.Name -Name 'Script' -Value $pr.Value }
+        }
+    }
+
+    #---------------- Per user hives ----------------
+    Invoke-Section 'UserHives' {
+        $profs = @(Get-CimInstance Win32_UserProfile -ErrorAction Stop | Where-Object { $_.LocalPath -and $_.SID })
+        foreach ($up in $profs) {
+            $sid = [string]$up.SID; $lp = [string]$up.LocalPath
+            $scope = 'User:' + (Split-Path $lp -Leaf)
+            $hive = $sid; $cls = "${sid}_Classes"; $loaded = @()
+            if (-not (Test-Path -LiteralPath "Registry::HKEY_USERS\$sid")) {
+                if ($Opts.SkipOfflineHives) { continue }
+                $nt = Join-Path $lp 'NTUSER.DAT'
+                if (-not (Test-Path -LiteralPath $nt)) { continue }
+                $tmp = "HuntTmp_$sid"
+                & reg.exe load "HKU\$tmp" $nt 2>&1 | Out-Null
+                if ($LASTEXITCODE -ne 0) { $errors.Add("[UserHives] could not load $nt"); continue }
+                $hive = $tmp; $loaded += $tmp; $cls = $null
+                $uc = Join-Path $lp 'AppData\Local\Microsoft\Windows\UsrClass.dat'
+                if (Test-Path -LiteralPath $uc) {
+                    & reg.exe load "HKU\${tmp}_Classes" $uc 2>&1 | Out-Null
+                    if ($LASTEXITCODE -eq 0) { $cls = "${tmp}_Classes"; $loaded += $cls }
+                }
+            }
+            try {
+                $root = "Registry::HKEY_USERS\$hive"
+                foreach ($sub in 'Run', 'RunOnce', 'RunOnceEx', 'RunServices', 'RunServicesOnce', 'Policies\Explorer\Run') { Scan-RunKey "$root\Software\Microsoft\Windows\CurrentVersion\$sub" $scope $lp }
+                Scan-Named "$root\Software\Microsoft\Windows NT\CurrentVersion\Windows" @('Load', 'Run') 'WindowsLoadRun' $scope $lp 'High' 'Per-user Windows Load/Run value is set'
+                Scan-Named "$root\Environment" @('UserInitMprLogonScript') 'LogonScript' $scope $lp 'High' 'UserInitMprLogonScript runs at logon'
+                Scan-Named "$root\Software\Microsoft\Command Processor" @('AutoRun') 'CmdAutoRun' $scope $lp 'High' 'Per-user cmd.exe AutoRun is set'
+                Scan-Named "$root\Software\Microsoft\Windows NT\CurrentVersion\Winlogon" @('Shell') 'Winlogon' $scope $lp 'High' 'Per-user Winlogon Shell override'
+                Scan-Named "$root\Control Panel\Desktop" @('SCRNSAVE.EXE') 'Screensaver' $scope $lp
+                foreach ($k in (Get-ChildItem -LiteralPath "$root\Software\Microsoft\Windows\CurrentVersion\Group Policy\Scripts" -Recurse -ErrorAction SilentlyContinue)) {
+                    foreach ($pr in (Get-RegProps $k.PSPath | Where-Object { $_.Name -eq 'Script' })) { Add-Persist -Category 'GPScript' -Scope $scope -Location $k.Name -Name 'Script' -Value $pr.Value -Profile $lp }
+                }
+                if ($cls) {
+                    $croot = "Registry::HKEY_USERS\$cls"
+                    foreach ($h in 'ms-settings', 'mscfile', 'exefile', 'Folder', 'ms-msdt') {
+                        $cp = "$croot\$h\Shell\Open\Command"
+                        $dv = (Get-Item -LiteralPath $cp -ErrorAction SilentlyContinue).GetValue('')
+                        if ($dv) { Add-Finding 'High' 'ClassHandlerOverride' "$scope | $h" 'Per-user shell handler override (UAC bypass or hijack technique)' ([string]$dv); Add-Persist -Category 'ClassHandlerOverride' -Scope $scope -Location $cp -Name $h -Value $dv -Profile $lp }
+                    }
+                    foreach ($c in (Get-ChildItem -LiteralPath "$croot\CLSID" -ErrorAction SilentlyContinue)) {
+                        foreach ($srv in 'InprocServer32', 'LocalServer32') {
+                            $sv = (Get-Item -LiteralPath "$($c.PSPath)\$srv" -ErrorAction SilentlyContinue).GetValue('')
+                            if ($sv) { Add-Persist -Category 'ComHijackCandidate' -Scope $scope -Location $c.Name -Name $srv -Value $sv -Kind $(if ($srv -eq 'InprocServer32') { 'Dll' } else { 'Command' }) -Profile $lp -Note 'Per-user CLSID registration' }
+                        }
+                    }
+                }
+                Scan-StartupFolder (Join-Path $lp 'AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup') $scope $lp
+                foreach ($pf in 'Documents\WindowsPowerShell\profile.ps1', 'Documents\WindowsPowerShell\Microsoft.PowerShell_profile.ps1', 'Documents\PowerShell\profile.ps1', 'Documents\PowerShell\Microsoft.PowerShell_profile.ps1') {
+                    $pp = Join-Path $lp $pf
+                    if (Test-Path -LiteralPath $pp -PathType Leaf) {
+                        Add-Finding 'High' 'PowerShellProfile' "$scope | $pf" 'PowerShell profile script present (runs on every PowerShell start)' $pp
+                        [void](Register-Script $pp 'PowerShellProfile' $scope)
+                        Add-Persist -Category 'PowerShellProfile' -Scope $scope -Location (Split-Path $pp) -Name (Split-Path $pp -Leaf) -Value $pp -Kind 'Info'
+                    }
+                }
+            } finally {
+                if ($loaded.Count -gt 0) {
+                    [gc]::Collect(); [gc]::WaitForPendingFinalizers()
+                    foreach ($h in ($loaded | Sort-Object -Descending)) { & reg.exe unload "HKU\$h" 2>&1 | Out-Null }
+                }
+            }
+        }
+    }
+
+    #---------------- Startup folders, GPO scripts, machine PowerShell profiles ----------------
+    Invoke-Section 'FileLocations' {
+        Scan-StartupFolder ([Environment]::GetFolderPath('CommonStartup')) 'AllUsers'
+        Scan-StartupFolder 'C:\Users\Default\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup' 'DefaultProfile'
+        foreach ($d in "$sys32\GroupPolicy\Machine\Scripts", "$sys32\GroupPolicy\User\Scripts") {
+            foreach ($f in (Get-ChildItem -LiteralPath $d -Recurse -File -Force -ErrorAction SilentlyContinue)) {
+                Add-Finding 'Low' 'LocalGPOScript' $f.Name 'Local Group Policy script file present' $f.FullName
+                [void](Register-Script $f.FullName 'LocalGPOScript' $f.Name)
+                Add-Persist -Category 'LocalGPOScript' -Scope 'Machine' -Location $f.DirectoryName -Name $f.Name -Value $f.FullName -Kind 'Info'
+            }
+        }
+        foreach ($pp in "$sys32\WindowsPowerShell\v1.0\profile.ps1", "$sys32\WindowsPowerShell\v1.0\Microsoft.PowerShell_profile.ps1", "$sysRoot\SysWOW64\WindowsPowerShell\v1.0\profile.ps1", "$env:ProgramFiles\PowerShell\7\profile.ps1") {
+            if (Test-Path -LiteralPath $pp -PathType Leaf) {
+                Add-Finding 'High' 'PowerShellProfile' $pp 'Machine wide PowerShell profile script present' $pp
+                [void](Register-Script $pp 'PowerShellProfile' 'Machine')
+                Add-Persist -Category 'PowerShellProfile' -Scope 'Machine' -Location (Split-Path $pp) -Name (Split-Path $pp -Leaf) -Value $pp -Kind 'Info'
+            }
+        }
+        $cmdH = (Get-FileRecord "$sys32\cmd.exe").SHA256; $psH = (Get-FileRecord "$sys32\WindowsPowerShell\v1.0\powershell.exe").SHA256
+        foreach ($a in 'sethc.exe', 'utilman.exe', 'osk.exe', 'narrator.exe', 'magnify.exe', 'displayswitch.exe', 'atbroker.exe') {
+            $r = Get-FileRecord "$sys32\$a"
+            if ($r -and $r.Exists -and ($r.SHA256 -eq $cmdH -or $r.SHA256 -eq $psH -or -not $r.IsMicrosoft)) { Add-Finding 'High' 'AccessibilityBinary' $a 'Accessibility binary is a copy of cmd/powershell or is not Microsoft signed' $r.Path }
+        }
+        $hl = @(Get-Content -LiteralPath "$sys32\drivers\etc\hosts" -ErrorAction SilentlyContinue | Where-Object { $_ -and $_.Trim() -notmatch '^#' })
+        foreach ($l in $hl) { Add-Persist -Category 'HostsFile' -Scope 'Machine' -Location "$sys32\drivers\etc\hosts" -Name 'entry' -Value $l.Trim() -Kind 'Info' }
+        if ($hl.Count -gt 0) { Add-Finding 'Low' 'HostsFile' 'hosts' "$($hl.Count) active entries in the hosts file" ($hl -join ' | ') }
+    }
+
+    #---------------- WMI subscriptions and BITS ----------------
+    Invoke-Section 'WMI' {
+        $ns = 'root\subscription'
+        foreach ($c in @(Get-CimInstance -Namespace $ns -ClassName CommandLineEventConsumer -ErrorAction Stop)) {
+            $cmd = $c.CommandLineTemplate; if (-not $cmd) { $cmd = $c.ExecutablePath }
+            Add-Finding 'High' 'WMI' "CommandLineEventConsumer $($c.Name)" 'WMI permanent event consumer runs a command' ([string]$cmd)
+            Add-Persist -Category 'WMI-CommandLineConsumer' -Scope 'Machine' -Location $ns -Name $c.Name -Value $cmd
+        }
+        foreach ($c in @(Get-CimInstance -Namespace $ns -ClassName ActiveScriptEventConsumer -ErrorAction SilentlyContinue)) {
+            Add-Finding 'High' 'WMI' "ActiveScriptEventConsumer $($c.Name)" 'WMI permanent event consumer runs a script' ([string]$c.ScriptFileName)
+            Register-ScriptText "wmi://ActiveScript/$($c.Name)" ([string]$c.ScriptText) 'WMI' $c.Name
+            if ($c.ScriptFileName) { [void](Register-Script ([string]$c.ScriptFileName) 'WMI' $c.Name) }
+            Add-Persist -Category 'WMI-ActiveScriptConsumer' -Scope 'Machine' -Location $ns -Name $c.Name -Value ("$($c.ScriptingEngine) $($c.ScriptFileName)") -Kind 'Info'
+        }
+        foreach ($f in @(Get-CimInstance -Namespace $ns -ClassName __EventFilter -ErrorAction SilentlyContinue)) {
+            Add-Persist -Category 'WMI-EventFilter' -Scope 'Machine' -Location $ns -Name $f.Name -Value ([string]$f.Query) -Kind 'Info'
+            if ($f.Name -ne 'SCM Event Log Filter') { Add-Finding 'Medium' 'WMI' "EventFilter $($f.Name)" 'Non-default WMI event filter' ([string]$f.Query) }
+        }
+    }
+    Invoke-Section 'BITS' {
+        foreach ($j in @(Get-BitsTransfer -AllUsers -ErrorAction Stop)) {
+            $files = (@($j.FileList) | ForEach-Object { "$($_.RemoteName) -> $($_.LocalName)" }) -join '; '
+            Add-Persist -Category 'BITSJob' -Scope 'Machine' -Location 'BITS' -Name $j.DisplayName -Value ("$($j.OwnerAccount) $($j.JobState) $files") -Kind 'Info'
+            $sv = 'Low'; if ($j.NotifyCmdLine) { $sv = 'High' }
+            Add-Finding $sv 'BITS' "Job $($j.DisplayName)" 'BITS transfer job present (High if it has a notify command line)' ("$files notify=$($j.NotifyCmdLine)")
+        }
+    }
+
+    #---------------- Event logs ----------------
+    if (-not $Opts.SkipEventLogs) {
+        Invoke-Section 'EventLogs' {
+            $since = (Get-Date).AddDays(-1 * [int]$Opts.RecentDays)
+            $qs = @(
+                @{ Log = 'System'; Ids = @(7045, 104) },
+                @{ Log = 'Security'; Ids = @(1102, 4697, 4698, 4699, 4700, 4701, 4702, 4720, 4722, 4724, 4732) },
+                @{ Log = 'Microsoft-Windows-TaskScheduler/Operational'; Ids = @(106, 140, 141) },
+                @{ Log = 'Microsoft-Windows-WMI-Activity/Operational'; Ids = @(5861) },
+                @{ Log = 'Microsoft-Windows-Windows Defender/Operational'; Ids = @(1116, 1117, 5001, 5007, 5010, 5012) }
+            )
+            foreach ($q in $qs) {
+                $evs = $null
+                try { $evs = @(Get-WinEvent -FilterHashtable @{ LogName = $q.Log; Id = $q.Ids; StartTime = $since } -MaxEvents 400 -ErrorAction Stop) }
+                catch { if ($_.Exception.Message -notmatch 'No events were found') { $errors.Add("[EventLogs $($q.Log)] " + $_.Exception.Message) }; continue }
+                foreach ($e in $evs) {
+                    $msg = ([string]$e.Message -replace '\s+', ' '); if ($msg.Length -gt 400) { $msg = $msg.Substring(0, 400) }
+                    $ts = $e.TimeCreated.ToUniversalTime().ToString('s') + 'Z'
+                    $eventRows.Add([pscustomobject][ordered]@{ RecordType = 'Event'; TimeUtc = $ts; Log = $q.Log; Id = $e.Id; Message = $msg })
+                    if ($e.Id -eq 104 -or $e.Id -eq 1102) { Add-Finding 'High' 'EventLog' "Event $($e.Id) $ts" 'Event log was cleared' $msg }
+                    elseif ($e.Id -eq 7045) { $h = Get-PatternHits $msg; $sv = 'Low'; if ($h.Count -gt 0) { $sv = $h.Severity }; Add-Finding $sv 'EventLog' "Event 7045 $ts" "New service installed in the last $($Opts.RecentDays) days" $msg }
+                    elseif ($e.Id -eq 5861) { Add-Finding 'Medium' 'EventLog' "Event 5861 $ts" 'WMI permanent event subscription activity' $msg }
+                }
+            }
+        }
+    }
+
+    #---------------- Emit records ----------------
+    $sysInfo.ScanDurationSec = [int]((Get-Date) - $t0).TotalSeconds
+    $sysInfo.CollectorErrors = $errors.Count
+    [pscustomobject]$sysInfo
+    $findings
+    $taskRows
+    $persist
+    $svcRows
+    $fileCache.Values
+    $taskXml
+    $eventRows
+    foreach ($e in $scriptCache.Values) {
+        $e.Sources = ($e.Sources -join '; ')
+        [pscustomobject]$e
+    }
+    foreach ($m in $errors) { [pscustomobject]@{ RecordType = 'Error'; Message = $m } }
+}
+#endregion
+
+#region Central orchestration
+$ErrorActionPreference = 'Continue'
+$sevOrder = @{ High = 0; Medium = 1; Low = 2; Info = 3 }
+
+$targets = New-Object 'System.Collections.Generic.List[string]'
+if ($ComputerName) { foreach ($c in $ComputerName) { $targets.Add($c) } }
+if ($ComputerListPath) {
+    foreach ($l in (Get-Content -LiteralPath $ComputerListPath)) { $t = ($l -replace '#.*$', '').Trim(); if ($t) { $targets.Add($t) } }
+}
+if ($targets.Count -eq 0) { Write-Warning 'No targets supplied, scanning the local system only.'; $targets.Add($env:COMPUTERNAME) }
+$targets = @($targets | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Sort-Object -Unique)
+
+$runRoot = Join-Path $OutputRoot (Get-Date -Format 'yyyyMMdd_HHmmss')
+New-Item -ItemType Directory -Path $runRoot -Force | Out-Null
+$opts = @{
+    MaxScriptBytes = [int64]($MaxScriptSizeKB * 1KB); MaxTotalScriptBytes = [int64]($MaxTotalScriptMB * 1MB)
+    MaxHashBytes = [int64]($MaxHashSizeMB * 1MB); RecentDays = $RecentDays
+    SkipOfflineHives = [bool]$SkipOfflineHives; SkipDrivers = [bool]$SkipDrivers
+    SkipEventLogs = [bool]$SkipEventLogs; IncludeMicrosoftTaskXml = [bool]$IncludeMicrosoftTaskXml
+}
+$localAliases = @('.', 'localhost', '127.0.0.1', '::1', $env:COMPUTERNAME.ToLower(), ("$env:COMPUTERNAME.$env:USERDNSDOMAIN").ToLower())
+$batchRows = New-Object System.Collections.ArrayList
+$allFindings = New-Object System.Collections.ArrayList
+
+function Get-SafeName { param([string]$n) return ($n -replace '[\\/:*?"<>|]', '_') }
+
+function Save-SystemResult {
+    param([string]$Computer, [object[]]$Records, [double]$Seconds)
+    $dir = Join-Path $runRoot (Get-SafeName $Computer)
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $by = @{}
+    foreach ($g in ($Records | Where-Object { $_ -and $_.PSObject.Properties['RecordType'] } | Group-Object RecordType)) { $by[$g.Name] = @($g.Group) }
+    $drop = 'RecordType', 'PSComputerName', 'RunspaceId', 'PSShowComputerName'
+    function Out-Csv { param($Rows, [string]$Name, $Sort)
+        if ($Rows -and @($Rows).Count -gt 0) {
+            $r = @($Rows)
+            if ($Sort) { $r = @($r | Sort-Object $Sort) }
+            $r | Select-Object * -ExcludeProperty $drop | Export-Csv -LiteralPath (Join-Path $dir $Name) -NoTypeInformation -Encoding UTF8
+        }
+    }
+    $sevSort = @({ $sevOrder[[string]$_.Severity] }, 'Category', 'Item')
+    $fnd = @($by['Finding'])
+    Out-Csv $fnd 'Findings.csv' $sevSort
+    Out-Csv $by['Task'] 'ScheduledTasks.csv' $null
+    Out-Csv $by['Persistence'] 'Persistence.csv' $null
+    Out-Csv $by['Service'] 'Services.csv' $null
+    Out-Csv $by['Binary'] 'Binaries.csv' $null
+    Out-Csv $by['Event'] 'RecentEvents.csv' $null
+    if ($by['Error']) { ($by['Error'] | ForEach-Object { $_.Message }) | Set-Content -LiteralPath (Join-Path $dir 'CollectorErrors.log') -Encoding UTF8 }
+
+    if ($by['TaskXml']) {
+        $xd = Join-Path $dir 'TaskXml'; New-Item -ItemType Directory -Path $xd -Force | Out-Null
+        foreach ($x in $by['TaskXml']) { Set-Content -LiteralPath (Join-Path $xd ((Get-SafeName $x.Name) + '.xml')) -Value $x.Xml -Encoding UTF8 }
+    }
+    $scriptCount = 0
+    if ($by['Script']) {
+        $sd = Join-Path $dir 'CollectedScripts'; New-Item -ItemType Directory -Path $sd -Force | Out-Null
+        foreach ($s in $by['Script']) {
+            $copied = ''
+            if ($s.ContentBase64) {
+                $sha8 = 'nohash'; if ($s.SHA256 -match '^[0-9A-Fa-f]{64}$') { $sha8 = $s.SHA256.Substring(0, 8) }
+                if ($s.OriginalPath -match '^[A-Za-z0-9-]+://') { $leaf = Get-SafeName $s.OriginalPath } else { $leaf = Get-SafeName ([IO.Path]::GetFileName($s.OriginalPath)) }
+                if ($leaf.Length -gt 90) { $leaf = $leaf.Substring($leaf.Length - 90) }
+                $copied = "{0}_{1}.collected" -f $sha8, $leaf
+                try { [IO.File]::WriteAllBytes((Join-Path $sd $copied), [Convert]::FromBase64String($s.ContentBase64)); $scriptCount++ } catch { $copied = 'WRITE_ERROR' }
+            }
+            Add-Member -InputObject $s -NotePropertyName CopiedAs -NotePropertyValue $copied -Force
+        }
+        $by['Script'] | Select-Object * -ExcludeProperty ($drop + 'ContentBase64') | Export-Csv -LiteralPath (Join-Path $sd 'ScriptIndex.csv') -NoTypeInformation -Encoding UTF8
+    }
+
+    $si = $by['SystemInfo'] | Select-Object -First 1
+    if ($si) { $si | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath (Join-Path $dir 'SystemInfo.json') -Encoding UTF8 }
+    $cnt = @{ High = 0; Medium = 0; Low = 0; Info = 0 }
+    foreach ($f in $fnd) { if ($f -and $cnt.ContainsKey([string]$f.Severity)) { $cnt[[string]$f.Severity]++ } ; if ($f) { [void]$allFindings.Add(([pscustomobject]@{ Computer = $Computer; Severity = $f.Severity; Category = $f.Category; Item = $f.Item; Reason = $f.Reason; Detail = $f.Detail })) } }
+    $bin = @($by['Binary'])
+    $unsigned = @($bin | Where-Object { $_.Exists -and $_.SigStatus -ne 'Valid' }).Count
+    $nonMs = @($bin | Where-Object { $_.Exists -and $_.SigStatus -eq 'Valid' -and -not $_.IsMicrosoft }).Count
+
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.AppendLine("LotL / persistence inventory summary: $Computer")
+    [void]$sb.AppendLine("Collected: $((Get-Date).ToUniversalTime().ToString('s'))Z   Duration: $([int]$Seconds)s   Script version: $ScriptVersion")
+    if ($si) {
+        [void]$sb.AppendLine("OS: $($si.OS) ($($si.Version))   Domain: $($si.Domain)   Last boot UTC: $($si.LastBootUtc)")
+        [void]$sb.AppendLine("Scanned as: $($si.ScanUser)   Elevated: $($si.IsElevated)   Logged on: $($si.LoggedOnUser)")
+        [void]$sb.AppendLine("Local administrators: $($si.LocalAdmins)")
+    }
+    [void]$sb.AppendLine('')
+    [void]$sb.AppendLine("Findings: High=$($cnt.High)  Medium=$($cnt.Medium)  Low=$($cnt.Low)")
+    [void]$sb.AppendLine("Inventory: tasks(actions)=$(@($by['Task']).Count)  autostart items=$(@($by['Persistence']).Count)  services/drivers=$(@($by['Service']).Count)  binaries inspected=$($bin.Count)")
+    [void]$sb.AppendLine("Binaries not validly signed: $unsigned   Validly signed by non-Microsoft vendors: $nonMs   Scripts copied: $scriptCount")
+    $errN = @($by['Error']).Count
+    if ($errN -gt 0) { [void]$sb.AppendLine("Collector section errors: $errN (see CollectorErrors.log)") }
+    foreach ($sv in 'High', 'Medium') {
+        $set = @($fnd | Where-Object { $_.Severity -eq $sv } | Select-Object -First 60)
+        if ($set.Count -gt 0) {
+            [void]$sb.AppendLine(''); [void]$sb.AppendLine("---- $sv findings (up to 60, see Findings.csv) ----")
+            foreach ($f in $set) { [void]$sb.AppendLine("[$($f.Category)] $($f.Item): $($f.Reason)") }
+        }
+    }
+    $sb.ToString() | Set-Content -LiteralPath (Join-Path $dir 'Summary.txt') -Encoding UTF8
+    $row = [pscustomobject]@{ Computer = $Computer; Status = 'Success'; Seconds = [int]$Seconds; High = $cnt.High; Medium = $cnt.Medium; Low = $cnt.Low; Tasks = @($by['Task']).Count; Persistence = @($by['Persistence']).Count; Services = @($by['Service']).Count; ScriptsCopied = $scriptCount; NonMicrosoftOrUnsignedBinaries = ($unsigned + $nonMs); Error = '' }
+    [void]$batchRows.Add($row)
+    Write-Host ("[{0}] done: High={1} Medium={2} Low={3}" -f $Computer, $cnt.High, $cnt.Medium, $cnt.Low) -ForegroundColor Green
+}
+function Save-Failure {
+    param([string]$Computer, [string]$Status, [string]$Reason)
+    $dir = Join-Path $runRoot (Get-SafeName $Computer)
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $Reason | Set-Content -LiteralPath (Join-Path $dir 'Error.txt') -Encoding UTF8
+    [void]$batchRows.Add([pscustomobject]@{ Computer = $Computer; Status = $Status; Seconds = 0; High = ''; Medium = ''; Low = ''; Tasks = ''; Persistence = ''; Services = ''; ScriptsCopied = ''; NonMicrosoftOrUnsignedBinaries = ''; Error = $Reason })
+    Write-Host "[$Computer] $Status : $Reason" -ForegroundColor Red
+}
+
+$localTargets = @($targets | Where-Object { $localAliases -contains $_.ToLower() })
+$remoteTargets = @($targets | Where-Object { $localAliases -notcontains $_.ToLower() })
+Write-Host "Run folder: $runRoot"
+Write-Host "Targets: $($targets.Count) ($($remoteTargets.Count) remote, $($localTargets.Count) local)"
+
+foreach ($lt in $localTargets) {
+    Write-Host "[$lt] collecting locally..."
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    try { $recs = @(& $collector $opts); Save-SystemResult $env:COMPUTERNAME $recs $sw.Elapsed.TotalSeconds }
+    catch { Save-Failure $lt 'Failed' $_.Exception.Message }
+}
+
+if ($remoteTargets.Count -gt 0) {
+    $icm = @{ ComputerName = $remoteTargets; ScriptBlock = $collector; ArgumentList = @($opts); ThrottleLimit = $ThrottleLimit; AsJob = $true; SessionOption = (New-PSSessionOption -OpenTimeout 30000 -CancelTimeout 10000) }
+    if ($Credential) { $icm.Credential = $Credential }
+    if ($UseSSL) { $icm.UseSSL = $true }
+    $start = Get-Date
+    $job = Invoke-Command @icm
+    $done = @{}
+    $finalStates = 'Completed', 'Failed', 'Stopped', 'Disconnected'
+    while ($true) {
+        $pending = @($job.ChildJobs | Where-Object { -not $done.ContainsKey($_.Id) })
+        if ($pending.Count -eq 0) { break }
+        foreach ($c in $pending) {
+            if ($finalStates -contains [string]$c.State) {
+                $done[$c.Id] = $true
+                $comp = [string]$c.Location
+                $jobErr = $null
+                $recs = @(Receive-Job -Job $c -ErrorVariable jobErr -ErrorAction SilentlyContinue)
+                $has = @($recs | Where-Object { $_ -and $_.PSObject.Properties['RecordType'] -and $_.RecordType -eq 'SystemInfo' }).Count
+                if ($has -gt 0) { Save-SystemResult $comp $recs ((Get-Date) - $start).TotalSeconds }
+                else {
+                    $why = ''
+                    if ($c.JobStateInfo.Reason) { $why = $c.JobStateInfo.Reason.Message } elseif ($jobErr) { $why = ($jobErr | ForEach-Object { $_.ToString() }) -join ' | ' }
+                    Save-Failure $comp ([string]$c.State) $why
+                }
+            }
+        }
+        if (((Get-Date) - $start).TotalMinutes -gt $TimeoutMinutes) {
+            Stop-Job -Job $job -ErrorAction SilentlyContinue
+            foreach ($c in @($job.ChildJobs | Where-Object { -not $done.ContainsKey($_.Id) })) { Save-Failure ([string]$c.Location) 'Timeout' "Exceeded $TimeoutMinutes minutes" }
+            break
+        }
+        Start-Sleep -Seconds 2
+    }
+    Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
+}
+
+$batchRows | Sort-Object Computer | Export-Csv -LiteralPath (Join-Path $runRoot 'BatchSummary.csv') -NoTypeInformation -Encoding UTF8
+if ($allFindings.Count -gt 0) {
+    $allFindings | Sort-Object @{ Expression = { $sevOrder[[string]$_.Severity] } }, Computer, Category | Export-Csv -LiteralPath (Join-Path $runRoot 'AllFindings.csv') -NoTypeInformation -Encoding UTF8
+}
+Write-Host ''
+$batchRows | Sort-Object Computer | Format-Table Computer, Status, Seconds, High, Medium, Low, Error -AutoSize
+Write-Host "Results: $runRoot"
+#endregion

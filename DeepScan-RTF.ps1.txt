@@ -1,0 +1,323 @@
+<#
+.SYNOPSIS
+  Static RTF triage with OLE object decoding. Never opens or renders a document.
+
+.DESCRIPTION
+  Walks a folder (or takes one file) and, for each .rtf:
+    - counts relevant control words (template, object, objupdate, field, datastore, bin, ...)
+    - decodes escapes (\'hh, \uN, \\) and strips control words to get a plain-text view
+    - carves every \objdata hex blob, parses the OLE1 wrapper (class, topic, item, native data),
+      identifies the native payload type (PE, LNK, CFB, ZIP, nested RTF), reads the CFB root CLSID,
+      pulls ASCII and UTF-16 strings, and surfaces URLs, UNC paths, file paths and risky ProgIDs
+    - optionally writes carved blobs to disk (inert .bin files; do not execute them)
+  Output: one summary CSV (per file) and one objects CSV (per embedded object).
+
+  Run on an isolated analysis host. Carved .bin files may be quarantined by AV.
+#>
+param(
+    [Parameter(Mandatory)][string]$Path,
+    [string]$OutCsv = ".\rtf_scan.csv",
+    [string]$ObjectsCsv = ".\rtf_objects.csv",
+    [string]$ExtractDir = "",
+    [string]$InternalRegex = '^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)',
+    [string]$BenignHosts = '(^|\.)(schemas\.microsoft\.com|microsoft\.com|w3\.org|purl\.org|ns\.adobe\.com|openxmlformats\.org)$'
+)
+
+$latin = [Text.Encoding]::GetEncoding(28591)
+$SEP   = [string][char]1          # placeholder for a literal backslash
+$sha   = [Security.Cryptography.SHA256]::Create()
+
+$netPatterns = @(
+    '\\\\[A-Za-z0-9._-]{2,}\\[\x20-\x7E]*',
+    '(?i)https?://[^\s\x00()<>"{}\\]+',
+    '(?i)file://[^\s\x00()<>"{}]+',
+    '@SSL', 'DavWWWRoot'
+)
+
+$oleWords = '(?i)(Equation\.[23]|OLE2Link|StdOleLink|Package|htmlfile|Shell\.Explorer|WebBrowser|InternetExplorer\.Application|mshta|powershell|cmd\.exe|wscript|cscript|ScriptControl|Shell\.Application|ShellExecute|rundll32)'
+$suspectClass = '(?i)Shell\.Explorer|WebBrowser|htmlfile|InternetExplorer|StdOleLink|OLE2Link|Equation|Package|ScriptControl|WScript|Shell\.Application|XMLHTTP'
+$interesting = '(?i)(https?://|file://|\\\\[A-Za-z0-9._-]{2,}\\|[A-Za-z]:\\|\.(exe|dll|lnk|hta|js|jse|vbs|vbe|ps1|bat|cmd|scr|jar|sct|wsf|cpl|msi|dotm|docm|xlsm|url)\b|Shell\.Explorer|WebBrowser|htmlfile|InternetExplorer|StdOleLink|OLE2Link|Equation|Package|powershell|cmd\.exe|mshta|wscript|cscript|rundll32|regsvr32|ShellExecute|Scripting\.|XMLHTTP)'
+
+# Small convenience table of well-known CLSIDs. The class-name string is the primary signal.
+$clsidNames = @{
+    '0002CE02-0000-0000-C000-000000000046' = 'Equation 3.0'
+    '0003000C-0000-0000-C000-000000000046' = 'Package'
+    '00000300-0000-0000-C000-000000000046' = 'StdOleLink'
+    '00000303-0000-0000-C000-000000000046' = 'File Moniker'
+    '79EAC9E0-BAF9-11CE-8C82-00AA004BA90B' = 'URL Moniker'
+    '8856F961-340A-11D0-A96B-00C04FD705A2' = 'Shell.Explorer (WebBrowser)'
+    'EAB22AC3-30C1-11CF-A7EB-0000C05BAE0B' = 'Shell.Explorer.1 (WebBrowser)'
+}
+
+$cw = 'objemb','objlink','objautlink','objupdate','objdata','object','field','fldinst','template',
+      'mmodso','mmdatasource','datastore','bin','pict','shppict'
+
+# ---------------------------------------------------------------- helpers
+
+function Convert-Rtf([string]$s) {
+    $s = $s.Replace('\\', $SEP)
+    $s = [regex]::Replace($s, '\\''([0-9a-fA-F]{2})', [Text.RegularExpressions.MatchEvaluator]{
+        param($m)
+        $v = [Convert]::ToInt32($m.Groups[1].Value, 16)
+        if ($v -eq 0x5C) { $SEP } else { [string][char]$v } })
+    $s = [regex]::Replace($s, '\\u(-?\d+)\??', [Text.RegularExpressions.MatchEvaluator]{
+        param($m)
+        $v = ([int]$m.Groups[1].Value) -band 0xFFFF
+        if ($v -eq 0x5C) { $SEP } else { [string][char]$v } })
+    $s = $s -replace '\\\*', ''
+    $s = [regex]::Replace($s, '\\[a-zA-Z]+-?\d* ?', '')
+    $s = $s -replace '[{}]', ''
+    $s.Replace($SEP, '\')
+}
+
+function Convert-Hex([string]$h) {
+    if ($h.Length % 2) { $h = $h.Substring(0, $h.Length - 1) }
+    if ([Convert].GetMethod('FromHexString', [Type[]]@([string]))) { return [Convert]::FromHexString($h) }
+    $b = New-Object byte[] ($h.Length / 2)
+    for ($i = 0; $i -lt $b.Length; $i++) { $b[$i] = [Convert]::ToByte($h.Substring(2 * $i, 2), 16) }
+    return $b
+}
+
+function Get-Sha([byte[]]$b) { ([BitConverter]::ToString($sha.ComputeHash($b))).Replace('-', '') }
+
+function Get-NetHits([string]$t) {
+    foreach ($p in $netPatterns) {
+        [regex]::Matches($t, $p) | ForEach-Object { $_.Value.Trim() }
+    }
+}
+
+function Get-Strings([byte[]]$b, [int]$min = 6) {
+    $pat = '[\x20-\x7E]{' + $min + ',}'
+    $views = @($latin.GetString($b), [Text.Encoding]::Unicode.GetString($b))
+    if ($b.Length -gt 1) { $views += [Text.Encoding]::Unicode.GetString($b, 1, $b.Length - 1) }
+    $out = foreach ($v in $views) { [regex]::Matches($v, $pat) | ForEach-Object { $_.Value } }
+    $out | Sort-Object -Unique
+}
+
+function Get-RefFlags([string]$ref) {
+    $out = @()
+    $h = ''
+    if ($ref -match '^\\\\([^\\/]+)[\\/]')                       { $h = $Matches[1]; $out += 'UNC_REF' }
+    elseif ($ref -match '(?i)^file://([^/\\:]+)')                { $h = $Matches[1] }
+    elseif ($ref -match '(?i)^(https?|ftp)://([^/:@\\]+)')       { $h = $Matches[2] }
+    if ($h -match '^[A-Za-z]$') { $h = '' }                       # file://C:/ is a drive letter, not a host
+    if ($ref -match '@SSL|DavWWWRoot|@\d{2,5}\\')                { $out += 'WEBDAV_REF' }
+    $h = $h -replace '@.*$', ''
+    if ($h -and $h -notmatch $InternalRegex -and $h -notmatch '^(localhost|127\.)' -and $h -notmatch $BenignHosts) {
+        $out += 'EXTERNAL_REF'
+    }
+    return $out
+}
+
+# OLE1 object wrapper: version(4) format(4) class(len+str) topic(len+str) item(len+str) [nativeSize(4) native...]
+function Read-LenStr([byte[]]$b, [ref]$pos) {
+    if (($pos.Value + 4) -gt $b.Length) { throw 'eof' }
+    $n = [int][BitConverter]::ToUInt32($b, $pos.Value)
+    $pos.Value += 4
+    if ($n -eq 0) { return '' }
+    if ($n -lt 0 -or $n -gt 1024 -or ($pos.Value + $n) -gt $b.Length) { throw 'bad length' }
+    $s = $latin.GetString($b, $pos.Value, $n - 1)
+    $pos.Value += $n
+    return $s
+}
+
+function Read-Ole1([byte[]]$b) {
+    $r = [pscustomobject]@{ Format = ''; Class = ''; Topic = ''; Item = ''; NativeOffset = -1; NativeSize = 0 }
+    try {
+        if ($b.Length -lt 12) { return $r }
+        if ([BitConverter]::ToUInt32($b, 0) -ne 0x501) { return $r }
+        $fmt = [BitConverter]::ToUInt32($b, 4)
+        $r.Format = switch ($fmt) { 1 { 'Linked' } 2 { 'Embedded' } 5 { 'Static' } default { "Fmt$fmt" } }
+        $pos = 8
+        $r.Class = Read-LenStr $b ([ref]$pos)
+        $r.Topic = Read-LenStr $b ([ref]$pos)
+        $r.Item  = Read-LenStr $b ([ref]$pos)
+        if ($fmt -eq 2 -and ($pos + 4) -le $b.Length) {
+            $n = [BitConverter]::ToUInt32($b, $pos)
+            $pos += 4
+            if ($n -gt 0 -and $n -le ($b.Length - $pos)) { $r.NativeOffset = $pos; $r.NativeSize = [int]$n }
+        }
+    } catch { }
+    return $r
+}
+
+function Get-Magic([byte[]]$b, [int]$off) {
+    if ($off -lt 0 -or ($off + 4) -gt $b.Length) { return '' }
+    $h = -join ($b[$off..($off + 3)] | ForEach-Object { '{0:X2}' -f $_ })
+    if ($h.StartsWith('4D5A'))   { return 'PE' }
+    if ($h -eq 'D0CF11E0')       { return 'CFB' }
+    if ($h.StartsWith('504B'))   { return 'ZIP' }
+    if ($h -eq '4C000000')       { return 'LNK' }
+    if ($h -eq '7B5C7274')       { return 'RTF_NESTED' }
+    if ($h -eq '25504446')       { return 'PDF' }
+    if ($h -eq '7F454C46')       { return 'ELF' }
+    if ($h.StartsWith('3C'))     { return 'HTML_XML' }
+    return ''
+}
+
+# Root entry CLSID of a compound file (OLE2 storage) located at $off inside $b
+function Get-CfbClsid([byte[]]$b, [int]$off) {
+    try {
+        if (($off + 0x200) -gt $b.Length) { return '' }
+        $ssz = 1 -shl [int][BitConverter]::ToUInt16($b, $off + 0x1E)
+        if ($ssz -ne 512 -and $ssz -ne 4096) { return '' }
+        $dir = [int][BitConverter]::ToUInt32($b, $off + 0x30)
+        $ent = $off + ($dir + 1) * $ssz
+        if (($ent + 0x60) -gt $b.Length) { return '' }
+        $g = New-Object byte[] 16
+        [Array]::Copy($b, $ent + 0x50, $g, 0, 16)
+        $guid = New-Object -TypeName Guid -ArgumentList (, $g)
+        return $guid.ToString().ToUpper()
+    } catch { return '' }
+}
+
+# ---------------------------------------------------------------- main
+
+$files = if (Test-Path -LiteralPath $Path -PathType Leaf) { Get-Item -LiteralPath $Path }
+         else { Get-ChildItem -LiteralPath $Path -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -ieq '.rtf' } }
+
+if ($ExtractDir) { New-Item -ItemType Directory -Force -Path $ExtractDir | Out-Null }
+$objRows = New-Object System.Collections.Generic.List[object]
+
+$results = foreach ($f in $files) {
+    $b = [IO.File]::ReadAllBytes($f.FullName)
+    $s = $latin.GetString($b)
+
+    $counts = [ordered]@{}
+    foreach ($k in $cw) { $counts[$k] = ([regex]::Matches($s, "\\$k(?![A-Za-z])")).Count }
+    $headerOk = $s.StartsWith('{\rt')
+    $plain = Convert-Rtf $s
+
+    $tmpl = ([regex]::Matches($s, '\\template(?![A-Za-z])\s*([^}]*)') | ForEach-Object { Convert-Rtf $_.Groups[1].Value }) -join ' | '
+    $cls  = ([regex]::Matches($s, '\\objclass(?![A-Za-z])\s*([^}]*)')  | ForEach-Object { Convert-Rtf $_.Groups[1].Value }) -join ' | '
+    $fld  = [regex]::Matches($s, '(?s)\\fldinst(?![A-Za-z])\s*(.{0,600}?)\}') | ForEach-Object { (Convert-Rtf $_.Groups[1].Value).Trim() }
+    $fldHits = $fld | Where-Object { $_ -match '(?i)INCLUDEPICTURE|INCLUDETEXT|\bLINK\b|HYPERLINK|IMPORT|DDEAUTO|\bDDE\b|MERGEFIELD' }
+
+    $flags = New-Object System.Collections.Generic.List[string]
+    $objNet = New-Object System.Collections.Generic.List[string]
+    $oleHits = New-Object System.Collections.Generic.List[string]
+    $fileObjs = New-Object System.Collections.Generic.List[object]
+    $objIdx = 0
+
+    foreach ($m in [regex]::Matches($s, '\\objdata(?![A-Za-z])\s*([0-9A-Fa-f\s]{64,})')) {
+        $objIdx++
+        $o = [pscustomobject]@{
+            File = $f.FullName; Index = $objIdx; Bytes = 0; SHA256 = ''; Magic = ''
+            Ole1Format = ''; Ole1Class = ''; Ole1Topic = ''; Ole1Item = ''
+            NativeSize = 0; NativeMagic = ''; NativeSHA256 = ''
+            CfbClsid = ''; CfbClsidName = ''; Interesting = ''; NetHits = ''; Carved = ''
+        }
+        try {
+            $blob = Convert-Hex ($m.Groups[1].Value -replace '\s', '')
+            $o.Bytes  = $blob.Length
+            $o.SHA256 = Get-Sha $blob
+            $o.Magic  = Get-Magic $blob 0
+
+            $ole = Read-Ole1 $blob
+            $o.Ole1Format = $ole.Format; $o.Ole1Class = $ole.Class; $o.Ole1Topic = $ole.Topic; $o.Ole1Item = $ole.Item
+
+            $native = $null
+            $cfbOff = -1
+            if ($ole.NativeOffset -ge 0) {
+                $native = New-Object byte[] $ole.NativeSize
+                [Array]::Copy($blob, $ole.NativeOffset, $native, 0, $ole.NativeSize)
+                $o.NativeSize   = $ole.NativeSize
+                $o.NativeMagic  = Get-Magic $native 0
+                $o.NativeSHA256 = Get-Sha $native
+                if ($o.NativeMagic -eq 'CFB') { $cfbOff = $ole.NativeOffset }
+            }
+            if ($cfbOff -lt 0 -and $o.Magic -eq 'CFB') { $cfbOff = 0 }
+            if ($cfbOff -ge 0) {
+                $o.CfbClsid = Get-CfbClsid $blob $cfbOff
+                if ($o.CfbClsid -and $clsidNames.ContainsKey($o.CfbClsid)) { $o.CfbClsidName = $clsidNames[$o.CfbClsid] }
+            }
+
+            $strs = @(Get-Strings $blob 6)
+            $o.Interesting = (@($strs | Where-Object { $_ -match $interesting } |
+                ForEach-Object { if ($_.Length -gt 200) { $_.Substring(0, 200) } else { $_ } } |
+                Select-Object -First 25) -join ' | ')
+            $nets = @(foreach ($t in $strs) { Get-NetHits $t }) | Where-Object { $_ } | Sort-Object -Unique
+            $o.NetHits = ($nets -join ' | ')
+            foreach ($n in $nets) { $objNet.Add($n) }
+            foreach ($t in $strs) { [regex]::Matches($t, $oleWords) | ForEach-Object { $oleHits.Add($_.Value) } }
+
+            if ($ExtractDir) {
+                $safe = ($f.BaseName -replace '[^\w\.-]', '_')
+                $p1 = Join-Path $ExtractDir ("{0}_obj{1}.bin" -f $safe, $objIdx)
+                [IO.File]::WriteAllBytes($p1, $blob)
+                $o.Carved = $p1
+                if ($native) {
+                    $p2 = Join-Path $ExtractDir ("{0}_obj{1}_native.bin" -f $safe, $objIdx)
+                    [IO.File]::WriteAllBytes($p2, $native)
+                    $o.Carved = "$p1 ; $p2"
+                }
+            }
+        } catch { $o.Interesting = "DECODE_ERROR: $($_.Exception.Message)"; $flags.Add('OBJ_DECODE_ERROR') }
+        $objRows.Add($o); $fileObjs.Add($o)
+    }
+    if ($counts['objdata'] -gt 0 -and $objIdx -eq 0) { $flags.Add('OBJDATA_NOT_DECODED') }
+
+    # network indicators from plain view, de-escaped raw view, and decoded objects
+    $hits = @(Get-NetHits $plain) + @(Get-NetHits ($s.Replace('\\', '\'))) + @($objNet) |
+            Where-Object { $_ } | ForEach-Object { $_.Trim() } | Sort-Object -Unique
+
+    # flags
+    if (-not $headerOk) { $flags.Add('BAD_HEADER') }
+    $remote = '^\s*("?)(\\\\|https?://|file://)|@SSL|DavWWWRoot'
+    if ($tmpl -match $remote) { $flags.Add('TEMPLATE_REMOTE') }
+    elseif ($counts['template'] -gt 0 -and $tmpl.Trim()) { $flags.Add('TEMPLATE_PRESENT') }
+    if ($fldHits | Where-Object { $_ -match $remote -or $_ -match '\\\\[A-Za-z0-9._-]+\\|https?://' }) { $flags.Add('FIELD_REMOTE') }
+    if ($fldHits | Where-Object { $_ -match '(?i)DDE' }) { $flags.Add('DDE') }
+    if ($counts['objlink'] -gt 0 -or $counts['objautlink'] -gt 0) { $flags.Add('LINKED_OBJECT') }
+    if ($counts['objupdate'] -gt 0) { $flags.Add('OBJ_AUTOUPDATE') }
+    if ($counts['objdata'] -gt 0 -or $counts['objemb'] -gt 0) { $flags.Add('EMBEDDED_OBJECT') }
+    if ($counts['mmodso'] -gt 0 -or $counts['mmdatasource'] -gt 0) { $flags.Add('DATASOURCE') }
+    if ($counts['bin'] -gt 0) { $flags.Add('BIN_BLOCK_PARSE_INCOMPLETE') }
+
+    $classes = @($cls) + @($fileObjs | ForEach-Object { $_.Ole1Class }) + @($fileObjs | ForEach-Object { $_.CfbClsidName })
+    if ($classes | Where-Object { $_ -and $_ -match $suspectClass }) { $flags.Add('SUSPECT_OLE_CLASS') }
+    if ($oleHits.Count -gt 0) { $flags.Add('OLE_SUSPECT_STRINGS') }
+    foreach ($o in $fileObjs) {
+        foreach ($mg in @($o.NativeMagic, $o.Magic)) {
+            switch ($mg) {
+                'PE'         { $flags.Add('EMBEDDED_PE') }
+                'LNK'        { $flags.Add('EMBEDDED_LNK') }
+                'ZIP'        { $flags.Add('EMBEDDED_ZIP') }
+                'RTF_NESTED' { $flags.Add('NESTED_RTF') }
+                'ELF'        { $flags.Add('EMBEDDED_ELF') }
+            }
+        }
+    }
+
+    $objRemote = $false
+    foreach ($h in $hits) { foreach ($fl in (Get-RefFlags $h)) { $flags.Add($fl) } }
+    foreach ($h in $objNet) { if ((Get-RefFlags $h).Count -gt 0) { $objRemote = $true } }
+    if ($counts['objupdate'] -gt 0 -and $objRemote) { $flags.Add('REMOTE_OLE_AUTOLOAD') }
+
+    $row = [ordered]@{
+        File = $f.FullName
+        SHA256 = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash
+        SizeBytes = $f.Length; FS_Modified = $f.LastWriteTimeUtc.ToString('u'); HeaderOK = $headerOk
+    }
+    foreach ($k in $cw) { $row[$k] = $counts[$k] }
+    $row['TemplateValue'] = $tmpl
+    $row['ObjClass']      = $cls
+    $row['ObjectCount']   = $objIdx
+    $row['Ole1Class']     = (($fileObjs | ForEach-Object { $_.Ole1Class } | Where-Object { $_ } | Sort-Object -Unique) -join ' | ')
+    $row['Ole1Format']    = (($fileObjs | ForEach-Object { $_.Ole1Format } | Where-Object { $_ } | Sort-Object -Unique) -join ' | ')
+    $row['NativeMagic']   = (($fileObjs | ForEach-Object { $_.NativeMagic } | Where-Object { $_ } | Sort-Object -Unique) -join ' | ')
+    $row['CfbClsidName']  = (($fileObjs | ForEach-Object { $_.CfbClsidName } | Where-Object { $_ } | Sort-Object -Unique) -join ' | ')
+    $row['ObjSHA256']     = (($fileObjs | ForEach-Object { $_.SHA256 } | Where-Object { $_ }) -join ' | ')
+    $row['DecodedStrings']= (($fileObjs | ForEach-Object { $_.Interesting } | Where-Object { $_ }) -join ' || ')
+    $row['FieldInstr']    = ($fldHits -join ' | ')
+    $row['OleHits']       = (($oleHits | Sort-Object -Unique) -join ' | ')
+    $row['RawHits']       = ($hits -join ' | ')
+    $row['Flags']         = (($flags | Sort-Object -Unique) -join ',')
+    [pscustomobject]$row
+}
+
+$results | Export-Csv -Path $OutCsv -NoTypeInformation -Encoding UTF8
+$objRows | Export-Csv -Path $ObjectsCsv -NoTypeInformation -Encoding UTF8
+Write-Host ("Scanned {0} RTF files, {1} flagged, {2} embedded objects decoded. Summary: {3}  Objects: {4}" -f
+    @($results).Count, @($results | Where-Object Flags).Count, $objRows.Count, $OutCsv, $ObjectsCsv)
+$results | Where-Object Flags | Select-Object File, Flags, Ole1Class, DecodedStrings | Format-Table -Wrap -AutoSize
